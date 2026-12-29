@@ -4,12 +4,37 @@ A small, unofficial client for Surfshark on Linux.
 
 **Not affiliated with or endorsed by Surfshark.** "Surfshark" is their trademark and is used here only to say which service this app connects to. This is a hobby project and a **beta**.
 
+<p align="center">
+  <img src="docs/home.png" width="300" alt="Home screen: connected to Tokyo, with speed, ping, map and recent servers">
+  <img src="docs/locations.png" width="300" alt="Server list with ping, load and favorites">
+</p>
+
 ## What it does
 
-- Connects to Surfshark servers with WireGuard, OpenVPN or IKEv2
-- Shows server load and ping, keeps favorites, and draws a map
-- **Browser location:** makes your browser's location and time zone fit the VPN server
-- Optional kill switch, split tunneling, ad-blocking DNS, MultiHop and auto-connect
+- **One-click connect** with WireGuard, OpenVPN or IKEv2. *Automatic* moves on to another one if the first doesn't get through.
+- **Pick a server your way:** search, favorites, live ping and load, or the smart location.
+- **Browser location:** makes your browser's location and time zone fit the VPN server.
+- **Kill switch, ad-blocking DNS and Invisible on LAN** (optional).
+- **Bypasser:** chosen apps or websites skip the VPN.
+- **MultiHop, rotating IP, dedicated IP, auto-connect** and a leak check.
+
+### Your browser matches the VPN
+
+Tidewire finds out which browser you use and tells you whether it gives your real location away. [How it works](#browser-location)
+
+<img src="docs/browser.png" width="460" alt="Browser location window: Brave and Firefox match Tokyo">
+
+### Every server on a map
+
+Click a dot to connect. The color shows how busy a server is.
+
+<img src="docs/map.png" width="700" alt="World map with a dot for each server city">
+
+### Everything in one settings page
+
+<img src="docs/settings.png" width="300" alt="Settings: protocol, MultiHop, rotating IP, kill switch and more">
+
+*The pictures use example data.*
 
 Two editions:
 
@@ -151,7 +176,7 @@ Please read these before you rely on it.
 - **Ad blocking (CleanWeb)** uses Mullvad's DNS, then AdGuard's, then Surfshark's plain DNS if the others fail. It tells you when it switches. It needs `systemd-resolved` for encrypted DNS.
 - The app contacts `1.1.1.1`, `8.8.8.8` and `9.9.9.9` to check that traffic gets through, and Surfshark to show your public IP. The leak check also uses `ipinfo.io`, and the speed test uses Cloudflare.
 - IKEv2, OpenVPN and NoBorders have had little real use. NoBorders servers may time out.
-- **Browser location** works with the browsers in the table above. With another browser, the app tells you it isn't supported yet.
+- **Browser location** works with the browsers in the table above. With any other browser, the app says so.
   - All of them were tested with real, unchanged browsers, except: Firefox from Snap (Ubuntu) and the Flatpak versions of Firefox, LibreWolf, Brave, Chrome, Edge and Vivaldi. Those follow the documented folders and are untested.
   - A browser reads the place when it starts. "Relaunch" inside Brave keeps the old time zone: close it and open it again.
   - Starting a browser by its full path (`/usr/bin/firefox`) in a terminal skips the time zone.
