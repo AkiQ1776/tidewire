@@ -59,6 +59,7 @@ elif name == "pkexec":
         if any(new.get(k) for k in ("killswitch", "block_ipv6", "invisible_lan", "bypass_apps", "guard")): r.write_text(b[1])
         else: r.unlink(missing_ok=True)
         print("ok")
+    elif b[0] == "location": print("ok")
     elif b[0] == "off": r.unlink(missing_ok=True); print("ok")
     elif b[0] == "status": print("table inet tidewire {}" if r.exists() else "")
 elif name == "pkill":
@@ -338,6 +339,102 @@ class Dns(Base):
             self.assertFalse(REAL_NAMES_WORK(0.5))
         with mock.patch.object(socket, "getaddrinfo", side_effect=lambda *a: time.sleep(3)):      # no answer at all
             t = time.monotonic(); self.assertFalse(REAL_NAMES_WORK(0.5)); self.assertLess(time.monotonic() - t, 2)
+
+
+class Location(Base):
+    """Location match. The real browsers are covered by tests/browser_check.py."""
+    def setUp(self):
+        super().setUp()
+        self.h = TMP / "home"; self.menu = TMP / "menu"; self.menu.mkdir(exist_ok=True)
+        for d in (".local", ".config/mozilla", ".config/systemd"): shutil.rmtree(self.h / d, True)
+        (self.menu / "firefox.desktop").write_text("[Desktop Entry]\nExec=/usr/lib/firefox/firefox %u\nTryExec=firefox\n")
+        (self.menu / "brave-origin.desktop").write_text("[Desktop Entry]\nExec=brave-origin %U\nExec=brave-origin --incognito\n")
+        for b in m.BROWSERS: (BIN / b).write_text(f'#!/bin/sh\necho "{b} $TZ $*"\n'); (BIN / b).chmod(0o755)
+        self.prof = self.h / ".config/mozilla/firefox/abc.default"; self.prof.mkdir(parents=True)
+        (self.prof / "prefs.js").write_text('user_pref("a.b", 1);\n')
+        (self.prof / "user.js").write_text('user_pref("mine", true);\n')
+        self.open = set()
+        for name, new in (("MENU_DIR", self.menu), ("BRAVE_POLICY", TMP / "brave-policy.json"),
+                          ("HELPER_SHA256", hashlib.sha256(b"").hexdigest()), ("running_browsers", lambda: self.open)):
+            p = mock.patch.object(m, name, new); p.start(); self.addCleanup(p.stop)
+        (TMP / "brave-policy.json").unlink(missing_ok=True)
+        self.ny = {"id": "x", "cc": "US", "city": "New York", "lat": 40.71, "lon": -74.0}
+        self.tokyo = {"id": "y", "cc": "JP", "city": "Tokyo", "lat": 35.69, "lon": 139.69}
+
+    def start(self, b, *a):
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.h)}
+        return subprocess.run([str(self.h / ".local/bin" / b), *a], env=env, capture_output=True, text=True).stdout.strip()
+
+    def test_time_zones(self):
+        if not m.ZONES.exists(): self.skipTest("tzdata is not installed")
+        for cc, city, lat, lon, want in (("US", "New York", 40.71, -74.0, "America/New_York"), ("US", "Dallas", 32.8, -96.8, "America/Chicago"),
+                                         ("US", "Phoenix", 33.4, -112.1, "America/Phoenix"), ("GB", "London", 51.5, -0.1, "Europe/London"),
+                                         ("AU", "Perth", -31.95, 115.86, "Australia/Perth"), ("AU", "Sydney", -33.87, 151.2, "Australia/Sydney")):
+            self.assertEqual(m.timezone({"cc": cc, "city": city, "lat": lat, "lon": lon}), want)
+        self.assertIsNone(m.timezone({"cc": "", "city": "own"}))
+
+    def test_off_changes_nothing(self):
+        m.connect_fallback(self.a)
+        self.assertFalse(m.TZFILE.exists()); self.assertFalse((self.h / ".local/bin/firefox").exists())
+        self.assertNotIn("geo.", (self.prof / "user.js").read_text())
+
+    def test_follows_the_server(self):
+        self.setting(match_location=True); m.match_location(self.ny)
+        self.assertEqual(self.start("firefox", "a b"), "firefox America/New_York a b")
+        self.assertEqual(self.start("brave-origin"), "brave-origin America/New_York")
+        m.match_location(self.tokyo)
+        self.assertEqual(self.start("firefox"), "firefox Asia/Tokyo")
+        js = (self.prof / "user.js").read_text()
+        self.assertIn("35.69", js); self.assertNotIn("40.71", js); self.assertIn("mine", js); self.assertEqual(js.count("begin"), 1)
+        menu = (self.h / ".local/share/applications/brave-origin.desktop").read_text()
+        self.assertEqual(menu.count(f"Exec={self.h}/.local/bin/brave-origin"), 2)
+        menu = (self.h / ".local/share/applications/firefox.desktop").read_text()
+        self.assertIn(f"\nExec={self.h}/.local/bin/firefox %u\nTryExec=firefox", menu)
+        unit = self.h / ".config/systemd/user/app-brave\\x2dorigin@.service.d/20-tidewire-location.conf"
+        self.assertIn(f"EnvironmentFile=-{m.TZFILE}", unit.read_text())
+
+    def test_open_browser_gets_a_note_only_when_the_place_changes(self):
+        self.setting(match_location=True); self.open = {"brave-origin"}
+        with mock.patch.object(m, "notify") as n:
+            m.match_location(self.ny); m.match_location(self.ny); self.assertEqual(n.call_count, 1)
+            m.match_location(self.tokyo); self.assertEqual(n.call_count, 2)
+
+    def test_connecting_sets_it_before_the_tunnel_and_never_fails_because_of_it(self):
+        self.setting(match_location=True); order = []
+        real = m.up_wireguard
+        with mock.patch.object(m, "match_location", lambda l: order.append("match")), \
+             mock.patch.object(m, "up_wireguard", lambda *a: (order.append("up"), real(*a))[1]):
+            m.connect_fallback(self.a)
+        self.assertEqual(order[:2], ["match", "up"])
+        with mock.patch.object(m, "match_location", side_effect=OSError("disk full")):
+            self.assertEqual(m.connect_fallback(self.b), "WireGuard")
+
+    def test_own_files_stay(self):
+        f = self.h / ".local/bin/firefox"; f.parent.mkdir(parents=True); f.write_text("#!/bin/sh\nmine\n")
+        self.setting(match_location=True); m.match_location(self.ny); self.assertIn("mine", f.read_text())
+        m.set_match_location(False); self.assertIn("mine", f.read_text())
+
+    def test_switch_on_and_off(self):
+        m._atomic(m.STATE, json.dumps({"last": self.a["id"]}))
+        with mock.patch.object(m, "timezone", lambda l: "Asia/Tokyo"): out, code = self.cli("location", "on")
+        self.assertIsNone(code); self.assertIn("is on", out); self.assertTrue(m.settings()["match_location"])
+        self.assertIn(["pkexec", m.HELPER, "admin", "location", "on"], self.calls())
+        # Firefox copies user.js into prefs.js: turning it off takes it out of both
+        prefs = self.prof / "prefs.js"; prefs.write_text(prefs.read_text() + "".join(
+            l + "\n" for l in (self.prof / "user.js").read_text().splitlines() if "geo." in l))
+        self.open = {"firefox"}; _, code = self.cli("location", "off"); self.assertIn("Close Firefox", code)
+        self.assertTrue(m.settings()["match_location"]); self.open = set()
+        m.BRAVE_POLICY.write_text("{}"); _, code = self.cli("location", "off"); self.assertIsNone(code)
+        self.assertIn(["pkexec", m.HELPER, "admin", "location", "off"], self.calls())
+        self.assertEqual(prefs.read_text(), 'user_pref("a.b", 1);\n')
+        self.assertEqual((self.prof / "user.js").read_text(), 'user_pref("mine", true);\n')
+        self.assertFalse(m.settings()["match_location"]); self.assertFalse(m.TZFILE.exists())
+        self.assertEqual([x for b in m.BROWSERS for x in m.starter_files(b) if x.exists() or x.parent.name.endswith(".d") and x.parent.exists()], [])
+
+    def test_an_old_helper_is_named_as_the_problem(self):
+        m._atomic(m.STATE, json.dumps({"last": self.a["id"]}))
+        with mock.patch.object(m, "HELPER_SHA256", "0" * 64): _, code = self.cli("location", "on")
+        self.assertIn("root helper", code); self.assertNotIn("location", json.dumps([c for c in self.calls() if c[0] == "pkexec"]))
 
 
 class Log(Base):
@@ -709,6 +806,14 @@ class Helper(unittest.TestCase):
                             sys.executable, str(HELPER_FILE)], env={"PATH": SYSTEM_PATH}, capture_output=True,
                            text=True, timeout=90)
         self.assertIn("PASSED", r.stdout, r.stdout + r.stderr)
+
+    def test_brave_policy(self):
+        self.box(r"""
+        mount -t tmpfs t /etc; F=/etc/brave/policies/managed/tidewire-location.json; H="$1 -I $2"
+        ! $H location on 2>/dev/null; ! $H admin location 2>/dev/null; ! $H admin location x 2>/dev/null; [ ! -e $F ]
+        $H admin location on; [ "$(cat $F)" = '{"DefaultGeolocationSetting": 2}' ]; [ "$(stat -c %a $F)" = 644 ]
+        echo x > ${F%/*}/other.json; $H admin location off; [ "$(ls ${F%/*})" = other.json ]; $H admin location off; echo PASSED
+        """, probe="mount -t tmpfs t /etc")
 
     def install_box(self, script):
         """The exact script "Install root helper" runs, with empty folders over the system ones."""

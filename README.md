@@ -94,6 +94,7 @@ This stops files from being swapped while you type your password. It **cannot** 
 | **Unblock internet** | Yes, if the kill switch is holding |
 | Turn off the kill switch or Invisible on LAN | Yes |
 | Add a website or app that skips the VPN while protected | Yes |
+| Turn location match on or off (only if Brave is installed) | Yes |
 | Install the helper | Yes |
 
 After you type it, the desktop usually remembers it for about five minutes. If you cancel the box while connected, nothing changes and you stay connected. If the VPN has dropped and you cancel, the internet stays blocked, but **Connect** still works without a password.
@@ -111,6 +112,8 @@ tidewire unblock                  get the internet back
 ```
 
 **No internet?** Click **Unblock internet** in the app, or run `tidewire unblock`. Restarting the computer also removes the kill switch.
+
+**Location match** (off by default) makes Brave, Brave Origin and Firefox fit the VPN server: turn it on in **Settings → Privacy and security**, or run `tidewire location on`. They start with the server's time zone. Firefox reports the server's position; Brave reports none. Close and reopen the browser after changing servers.
 
 To use a Surfshark Dedicated IP, download its WireGuard config from the website and choose **⋮ → Add dedicated IP…**.
 
@@ -136,6 +139,11 @@ Please read these before you rely on it.
 - **Ad blocking (CleanWeb)** uses Mullvad's DNS, then AdGuard's, then Surfshark's plain DNS if the others fail. It tells you when it switches. It needs `systemd-resolved` for encrypted DNS.
 - The app contacts `1.1.1.1`, `8.8.8.8` and `9.9.9.9` to check that traffic gets through, and Surfshark to show your public IP. The leak check also uses `ipinfo.io`, and the speed test uses Cloudflare.
 - IKEv2, OpenVPN and NoBorders have had little real use. NoBorders servers may time out.
+- **Location match** covers Brave, Brave Origin and Firefox installed as normal packages, not Flatpak or Snap.
+  - A browser reads the place when it starts. "Relaunch" inside Brave keeps the old time zone: close it and open it again.
+  - Starting a browser by its full path (`/usr/bin/firefox`) in a terminal skips the time zone.
+  - Your language stays the same, and websites you sign in to can know your location from your account.
+  - After disconnecting, browsers keep the last server's place.
 - Only English is complete. Newer texts are not translated.
 - Linux only.
 
@@ -159,6 +167,8 @@ python3 -m unittest discover -s tests -v
 ```
 
 The tests use fake system programs in a throwaway home folder, and private network namespaces for the firewall rules. To cut off the network as well: `unshare -rn python3 -m unittest discover -s tests`. One test sends real packets through the firewall rules and needs more than one user inside its namespace, so it is skipped under `unshare -rn`; run it on its own with `python3 -m unittest discover -s tests -k real_packets`.
+
+`python3 tests/browser_check.py` checks location match in the browsers installed on your PC, with throwaway profiles. Add `--net` to look for address leaks as well (needs a connected Tidewire).
 
 After changing the helper or its policy, update their fingerprints in `plus/tidewire.py` and `RELEASE_NOTES.md`. A test checks both.
 

@@ -19,8 +19,9 @@ CLI:  tidewire                  open the GUI (--minimized to start in the tray)
       tidewire speed            speed test through the current route
       tidewire bypass <cmd...>  launch a program outside the VPN (WireGuard only)
       tidewire stats            usage statistics
+      tidewire location on|off  browsers report the VPN server's location and time zone
 """
-import ipaddress, json, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request, zipfile
+import hashlib, ipaddress, json, math, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request, zipfile
 from pathlib import Path
 
 APP = "tidewire"
@@ -49,7 +50,7 @@ IPAPI = "https://surfshark.com/api/v1/server/user"
 HELPER = "/usr/local/libexec/tidewire-helper"
 OLD_HELPERS = ("/usr/local/libexec/sshark-helper", "/usr/local/libexec/sharkwg-helper")   # they only clear their own rules
 # What "Install root helper" installs. A test keeps these in step with the two files.
-HELPER_SHA256 = "e8703026418279ed8e5379af7ea1a61a712b3f4dad8a791bfdaf0f885aba3852"
+HELPER_SHA256 = "19fb5c10637fbf675b6f94ace6dfccc652294dcdd0e3620ccba58ba75d96ec23"
 POLICY_SHA256 = "4c05a5b0f1b80779911370f6b8e02264b9fe2927f601c683247d493dd80c266f"
 OFFICIAL_AUTOSTART = Path.home() / ".config" / "autostart" / "surfshark.desktop"
 WG, HOP, OVPN, IKE = "tdw", "tdwhop", "tdwovpn", "tdwike"
@@ -183,6 +184,7 @@ DEFAULT_SETTINGS = {
     "bypass_mode": "bypass",       # "bypass" = listed sites skip the VPN; "only" = only they use it
     "bypass_sites": [], "bypass_apps": [],
     "autoconnect_startup": False, "launch_at_login": False,
+    "match_location": False,       # browsers get the server's time zone and location (see match_location)
     "untrusted_wifi": False, "trusted_ssids": [],
     "exclude_countries": [], "icmp_bypass": False, "notifications": True, "accent": "#02bd88", "theme": "system", "language": "",
     "shortcuts": [],               # "Name = command or URL", shown after connecting
@@ -963,6 +965,174 @@ def up_ikev2(loc, ip, st):
     return None
 
 
+# ---------------------------------------------------------------- location match
+# Browsers follow the VPN server: its time zone (Brave, Brave Origin, Firefox), its position (Firefox), and no
+# position at all in Brave, whose policy can only block. Read when a browser starts; the system clock never changes.
+BROWSERS = {"brave": "brave-browser.desktop", "brave-origin": "brave-origin.desktop", "firefox": "firefox.desktop"}
+MENU_DIR = Path("/usr/share/applications")
+ZONES = Path("/usr/share/zoneinfo/zone.tab")
+TZFILE = CFG / "browser.env"          # "TZ=...", for a shell and for systemd
+BRAVE_POLICY = Path("/etc/brave/policies/managed/tidewire-location.json")
+OURS = "Tidewire location match"        # marks every file and block we may change or remove
+GEO_BLOCK = re.compile(rf"// {OURS}: begin\n.*?// {OURS}: end\n", re.S)
+GEO_SAVED = re.compile(r'^user_pref\("geo\.provider\.(?:network\.url|use_geoclue)",.*\n', re.M)
+TZ_FIX = {("US", c): "America/" + z for z, cities in (        # where the nearest zone city is in another zone
+    ("New_York", ("Atlanta", "Buffalo", "Charlotte", "Miami")), ("Denver", ("Salt Lake City",)),
+    ("Chicago", ("Dallas", "Houston", "Kansas City", "Nashville")), ("Los_Angeles", ("Bend", "Seattle")))
+    for c in cities}
+TZ_FIX["DE", "Frankfurt am Main"] = "Europe/Berlin"
+
+
+def timezone(loc):
+    """The server's time zone: the nearest zone city in its country (tzdata's zone.tab). None if unknown."""
+    if (loc.get("cc"), loc.get("city")) in TZ_FIX: return TZ_FIX[(loc["cc"], loc["city"])]
+    if loc.get("lat") is None or loc.get("lon") is None: return None
+    def deg(sign, d, m, sec): return (-1 if sign == "-" else 1) * (int(d) + int(m) / 60 + int(sec or 0) / 3600)
+    best = None
+    try: rows = ZONES.read_text().splitlines()
+    except OSError: return None
+    for row in rows:
+        cc, _, rest = row.partition("\t"); pos, _, name = rest.partition("\t")
+        m = cc == loc["cc"] and re.fullmatch(r"([+-])(\d\d)(\d\d)(\d\d)?([+-])(\d{3})(\d\d)(\d\d)?", pos)
+        if not m: continue
+        g = m.groups(); y, x = deg(*g[:4]), deg(*g[4:])
+        d = (y - loc["lat"]) ** 2 + ((x - loc["lon"]) * math.cos(math.radians(y))) ** 2
+        if best is None or d < best[0]: best = (d, name.split("\t")[0])
+    return best and best[1]
+
+
+def running_browsers():
+    """Which of BROWSERS are open right now."""
+    found = set()
+    for p in Path("/proc").glob("[0-9]*/exe"):
+        try: parts = Path(os.readlink(p)).parts
+        except OSError: continue                       # gone, or another user's
+        if parts[-1] in ("firefox", "firefox-bin"): found.add("firefox")
+        elif "brave-origin-bin" in parts or parts[-1] == "brave-origin": found.add("brave-origin")
+        elif parts[-1] == "brave": found.add("brave")
+    return found
+
+
+def installed_browsers():
+    """{command: its real path}, looking past our own start scripts."""
+    ours = str(Path.home() / ".local" / "bin")
+    path = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d.rstrip("/") != ours)
+    return {b: p for b in BROWSERS if (p := shutil.which(b, path=path))}
+
+
+def starter_files(browser):
+    """Start script, menu entry, and an addition to the unit systemd starts the browser with (its login entry
+    calls the browser by full path, past the script)."""
+    unit = "app-" + BROWSERS[browser].removesuffix(".desktop").replace("-", "\\x2d") + "@.service.d"
+    return (Path.home() / ".local" / "bin" / browser,
+            Path.home() / ".local" / "share" / "applications" / BROWSERS[browser],
+            Path.home() / ".config" / "systemd" / "user" / unit / "20-tidewire-location.conf")
+
+
+def is_ours(f):
+    try: return OURS in f.read_text(errors="replace")
+    except OSError: return False
+
+
+def write_starters():
+    """Every way a browser gets started sets TZ. The user's own files of that name are left alone."""
+    import shlex
+    units = False
+    for b, real in installed_browsers().items():
+        script, menu, unit = starter_files(b)
+        texts = {script: f'''#!/bin/sh
+# {OURS}: opens the browser with the VPN server's time zone. Turn it off in Tidewire's settings.
+f={shlex.quote(str(TZFILE))}
+[ -r "$f" ] && . "$f" && export TZ
+exec {shlex.quote(real)} "$@"
+''', unit: f"# {OURS}\n[Service]\nEnvironmentFile=-{str(TZFILE).replace('%', '%%')}\n"}
+        try: entry = (MENU_DIR / BROWSERS[b]).read_text()
+        except OSError: entry = ""
+        if entry:
+            texts[menu] = f"# {OURS}\n" + re.sub(rf"^Exec=(?:/\S*/)?{re.escape(b)}(?=\s|$)", lambda _: f"Exec={script}",
+                                                entry, flags=re.M)
+        for f, text in texts.items():
+            if f.is_symlink() or (f.exists() and not is_ours(f)): continue
+            if f.exists() and f.read_text() == text: continue
+            f.parent.mkdir(parents=True, exist_ok=True)
+            _atomic(f, text)
+            if f == script: f.chmod(0o755)
+            units = units or f == unit
+    if units: run(["systemctl", "--user", "daemon-reload"])
+
+
+def firefox_profiles():
+    for root in (Path.home() / ".mozilla" / "firefox", Path.home() / ".config" / "mozilla" / "firefox"):
+        yield from (p.parent for p in root.glob("*/prefs.js"))
+
+
+def write_firefox(lat=None, lon=None):
+    """Fixed position in every Firefox profile's user.js, read at the next start. Without one: take it out again."""
+    block = ""
+    if lat is not None:
+        url = "data:application/json," + json.dumps({"location": {"lat": lat, "lng": lon}, "accuracy": 2000})
+        block = (f"// {OURS}: begin\nuser_pref(\"geo.provider.network.url\", {json.dumps(url)});\n"
+                 f"user_pref(\"geo.provider.use_geoclue\", false);\n// {OURS}: end\n")
+    for prof in firefox_profiles():
+        f = prof / "user.js"
+        old = f.read_text() if f.exists() else ""
+        rest = GEO_BLOCK.sub("", old)
+        if not block and rest != old:                   # Firefox copied the values here; it is closed (checked)
+            prefs = prof / "prefs.js"; _atomic(prefs, GEO_SAVED.sub("", prefs.read_text())); prefs.chmod(0o600)
+        new = rest + ("\n" if block and rest and not rest.endswith("\n") else "") + block
+        if new == old: continue
+        if new: _atomic(f, new); f.chmod(0o600)
+        else: f.unlink()
+
+
+def match_location(loc):
+    """Point the browsers at this server. Called before the tunnel comes up, so a browser waiting for it is right."""
+    if not settings()["match_location"]: return
+    tz = timezone(loc)
+    if not tz: return                                   # an own config of unknown place: keep the last one
+    new = f"TZ={tz}\n"; old = TZFILE.read_text() if TZFILE.exists() else ""
+    _atomic(TZFILE, new); write_starters(); write_firefox(loc["lat"], loc["lon"])
+    if old != new and running_browsers():
+        notify("Restart your browser", "It still has the previous location and time zone. Close it fully and open it again.")
+
+
+def block_brave(on):
+    """Brave's own policy, written by the root helper (asks for a password)."""
+    if BRAVE_POLICY.exists() == on: return
+    try: current = hashlib.sha256(Path(HELPER).read_bytes()).hexdigest() == HELPER_SHA256
+    except OSError: current = False
+    if not current: raise RuntimeError("Click Install / update root helper in Settings first, then try again.")
+    helper("admin", "location", "on" if on else "off")
+
+
+def set_match_location(on):
+    """Turn location match on or off. Returns what to tell the user."""
+    has = installed_browsers()
+    if not on and "firefox" in running_browsers():
+        raise RuntimeError("Close Firefox first, then turn location match off.")
+    st = settings()
+    if on:
+        st["match_location"] = True; save_settings(st)
+        s = session(); locs = fetch_locations(cached=True)
+        loc = next((l for l in locs if l["id"] == (s["id"] if s else load_state()["last"])), None)
+        if loc: match_location(loc)
+        if "brave" in has or "brave-origin" in has:
+            try: block_brave(True)
+            except RuntimeError as e:
+                raise RuntimeError(f"Time zone and Firefox are set, but Brave can still share your location.\n{e}")
+        return "Location match is on. Close your browsers fully and open them again."
+    block_brave(False)
+    write_firefox()
+    for b in BROWSERS:
+        for f in starter_files(b):
+            if is_ours(f): f.unlink()
+            if f.suffix == ".conf" and f.parent.is_dir() and not any(f.parent.iterdir()): f.parent.rmdir()
+    run(["systemctl", "--user", "daemon-reload"])
+    TZFILE.unlink(missing_ok=True)
+    st["match_location"] = False; save_settings(st)
+    return "Location match is off. Close your browsers fully and open them again."
+
+
 def connect(loc, avoid_ip=None, proto=None, noborders=None):
     """One attempt with one protocol. True if traffic gets through. Use connect_fallback, which cleans up."""
     if official_app_up():
@@ -1009,6 +1179,8 @@ def connect(loc, avoid_ip=None, proto=None, noborders=None):
     if prev:
         log_session(prev, "Rotating IP" if avoid_ip else "Reconnected" if prev["id"] == loc["id"] else "Switched server")
     teardown()
+    try: match_location(target)
+    except (OSError, ValueError, RuntimeError) as e: notify("Location match failed", f"Your browsers may show another place. {e}")
     only = st["bypass_mode"] == "only"          # kill switch is armed before the tunnel comes up
     fw_apply([] if only else sites, connected=True, endpoints=servers, guard=sites if only else [])
     if proto == "wireguard":
@@ -1506,6 +1678,8 @@ def _cli(argv):
         import shlex
         launch_bypassed(shlex.join(argv[1:]))
         print("Launched " + ("through" if settings()["bypass_mode"] == "only" else "outside") + " the VPN")
+    elif cmd == "location" and argv[1:] in (["on"], ["off"]):
+        print(set_match_location(argv[1] == "on"))
     elif cmd == "stats":
         s = stats_summary()
         for k in ("today", "week", "all"):
@@ -2247,6 +2421,9 @@ def gui(minimized=False):
             chk("allow_lan", "Allow LAN while the kill switch blocks", f)
             chk("invisible_lan", "Invisible on LAN", f, "Other devices on your local network can't reach this PC. Needs the root helper.")
             chk("cleanweb", "CleanWeb / Threat protection", f, "Blocks ads, trackers and malware domains (Mullvad blocking DNS, encrypted).")
+            chk("match_location", "Browsers match the server's location", f,
+                "Brave, Brave Origin and Firefox use the server's time zone. Firefox reports the server's position,\n"
+                "Brave reports none. Applies when a browser starts. Brave needs the root helper and a password.")
             self.w["custom_dns"] = QLineEdit(placeholderText="e.g. 1.1.1.1, 9.9.9.9 (empty = Surfshark DNS)")
             f.addRow("Custom DNS", self.w["custom_dns"])
 
@@ -2391,7 +2568,9 @@ def gui(minimized=False):
             if st["bypass_apps"]: needs.append("app bypass")
             if needs and not helper_installed():
                 QMessageBox.information(self, "Tidewire", f"{', '.join(needs)} need the root helper. Install it below.")
+            match = st["match_location"]; st["match_location"] = settings()["match_location"]
             save_settings(st); set_autostart(st["launch_at_login"])
+            if match != st["match_location"]: self.bg("msg", lambda: set_match_location(match))
             if self.cu.text().strip() and (self.cp.text() or creds()[1]):
                 _write_private(CREDS, json.dumps({"user": self.cu.text().strip(), "pass": self.cp.text() or creds()[1]}))
                 self.load_settings_page()

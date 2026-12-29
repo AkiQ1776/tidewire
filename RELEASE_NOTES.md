@@ -1,3 +1,12 @@
+## 1.3.0 (beta)
+
+**Location match** (Settings → Privacy and security → *Browsers match the server's location*, or `tidewire location on`). Off by default.
+
+- Brave, Brave Origin and Firefox start with the VPN server's time zone. The computer's own clock and language stay as they are.
+- Firefox reports the server's position to websites you allow. In Brave, websites get no position.
+- It follows the server you connect to. An open browser keeps the old place until you close and reopen it; Tidewire tells you when.
+- The root helper changed: click **Install / update root helper** once.
+
 ## 1.2.0 (beta)
 
 Unofficial client for Surfshark on Linux. **Not affiliated with or endorsed by Surfshark.** GPL-3.0-or-later.
@@ -17,7 +26,7 @@ The Windows edition is removed. Protection still ends when you restart the compu
 Fingerprints (SHA-256) of the root helper files:
 
 ```
-e8703026418279ed8e5379af7ea1a61a712b3f4dad8a791bfdaf0f885aba3852  tidewire-helper
+19fb5c10637fbf675b6f94ace6dfccc652294dcdd0e3620ccba58ba75d96ec23  tidewire-helper
 4c05a5b0f1b80779911370f6b8e02264b9fe2927f601c683247d493dd80c266f  io.github.akiq1776.tidewire.helper.policy
 ```
 
