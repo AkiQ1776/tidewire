@@ -508,9 +508,10 @@ class Window(Base):
             # browser location: visible on the home screen, and one click switches it on
             with mock.patch.object(m, "installed_browsers", lambda: {"firefox": "/x/firefox"}):
                 w.matchbtn.setVisible(True); w._home_sig = None; w.refresh_home(); self.assertIn("not hidden", w.matchbtn.text())
-                with mock.patch.object(QMessageBox, "exec", lambda q: None), mock.patch.object(QMessageBox, "information"), \
+                with mock.patch.object(QMessageBox, "exec", lambda q: None), mock.patch.object(QMessageBox, "information") as told, \
                      mock.patch.object(QMessageBox, "clickedButton", lambda q: next(b for b in q.buttons() if b.text() == "Turn on")):
-                    w.matchbtn.click(); spin(lambda: m.settings()["match_location"] and "not hidden" not in w.matchbtn.text())
+                    w.matchbtn.click(); spin(lambda: told.called)      # wait for the message, or it opens for real later
+                self.assertTrue(m.settings()["match_location"]); self.assertNotIn("not hidden", w.matchbtn.text())
                 self.setting(match_location=False)
             # official app connected: No means nothing happens
             self.official(); n = len(self.calls())
