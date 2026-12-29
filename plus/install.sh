@@ -10,7 +10,7 @@ DESK="$HOME/.local/share/applications/tidewire.desktop"
 
 if [ "$1" = "--uninstall" ]; then
     [ ! -x "$BIN" ] || ! grep -q '"match_location": true' "$HOME/.config/tidewire/config.json" 2>/dev/null || "$BIN" location off ||
-        { echo "Location match couldn't be turned off, so nothing was removed."; exit 1; }
+        { echo "Browser location couldn't be turned off, so nothing was removed."; exit 1; }
     [ ! -x "$BIN" ] || "$BIN" down || { echo "Couldn't disconnect, so nothing was removed."; exit 1; }
     for f in tidewire-helper sshark-helper sharkwg-helper; do
         [ -e "/usr/local/libexec/$f" ] || continue

@@ -1,6 +1,6 @@
 ## 1.3.0 (beta)
 
-**Location match** (Settings → Privacy and security → *Browsers match the server's location*, or `tidewire location on`). Off by default.
+**Browser location** (the button on the home screen, or `tidewire location on`). Off by default. It keeps your browsers from giving away where you are.
 
 - Brave, Brave Origin and Firefox start with the VPN server's time zone. The computer's own clock and language stay as they are.
 - Firefox reports the server's position to websites you allow. In Brave, websites get no position.

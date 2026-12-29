@@ -353,7 +353,7 @@ class Location(Base):
         self.prof = self.h / ".config/mozilla/firefox/abc.default"; self.prof.mkdir(parents=True)
         (self.prof / "prefs.js").write_text('user_pref("a.b", 1);\n')
         (self.prof / "user.js").write_text('user_pref("mine", true);\n')
-        self.open = set()
+        self.open = {}
         for name, new in (("MENU_DIR", self.menu), ("BRAVE_POLICY", TMP / "brave-policy.json"),
                           ("HELPER_SHA256", hashlib.sha256(b"").hexdigest()), ("running_browsers", lambda: self.open)):
             p = mock.patch.object(m, name, new); p.start(); self.addCleanup(p.stop)
@@ -394,7 +394,7 @@ class Location(Base):
         self.assertIn(f"EnvironmentFile=-{m.TZFILE}", unit.read_text())
 
     def test_open_browser_gets_a_note_only_when_the_place_changes(self):
-        self.setting(match_location=True); self.open = {"brave-origin"}
+        self.setting(match_location=True); self.open = {"brave-origin": ""}
         with mock.patch.object(m, "notify") as n:
             m.match_location(self.ny); m.match_location(self.ny); self.assertEqual(n.call_count, 1)
             m.match_location(self.tokyo); self.assertEqual(n.call_count, 2)
@@ -409,6 +409,17 @@ class Location(Base):
         with mock.patch.object(m, "match_location", side_effect=OSError("disk full")):
             self.assertEqual(m.connect_fallback(self.b), "WireGuard")
 
+    def test_the_window_says_what_to_do(self):
+        text = m.match_info(); self.assertIn("Turn this on", text); self.assertIn("password", text)
+        self.setting(match_location=True); self.assertIn("after you connect", m.match_info())
+        m.match_location(self.ny); self.assertEqual(m.matched_place(), ("New York", "America/New_York"))
+        self.assertIn("Brave: ⚠ can still share", m.match_info())
+        m.BRAVE_POLICY.write_text("{}"); self.assertNotIn("⚠", m.match_info())
+        self.open = {"brave-origin": "", "firefox": "America/New_York"}; text = m.match_info()
+        self.assertIn("Brave Origin: ⚠ close it fully", text); self.assertIn("Firefox: New York time zone, location shows New York", text)
+        m.match_location({**self.tokyo, "city": "x\nexit 1;`y`$(z)"}); self.assertEqual(self.start("firefox"), "firefox Asia/Tokyo")
+        self.assertEqual(len(m.TZFILE.read_text().splitlines()), 2)
+
     def test_own_files_stay(self):
         f = self.h / ".local/bin/firefox"; f.parent.mkdir(parents=True); f.write_text("#!/bin/sh\nmine\n")
         self.setting(match_location=True); m.match_location(self.ny); self.assertIn("mine", f.read_text())
@@ -422,8 +433,8 @@ class Location(Base):
         # Firefox copies user.js into prefs.js: turning it off takes it out of both
         prefs = self.prof / "prefs.js"; prefs.write_text(prefs.read_text() + "".join(
             l + "\n" for l in (self.prof / "user.js").read_text().splitlines() if "geo." in l))
-        self.open = {"firefox"}; _, code = self.cli("location", "off"); self.assertIn("Close Firefox", code)
-        self.assertTrue(m.settings()["match_location"]); self.open = set()
+        self.open = {"firefox": ""}; _, code = self.cli("location", "off"); self.assertIn("Close Firefox", code)
+        self.assertTrue(m.settings()["match_location"]); self.open = {}
         m.BRAVE_POLICY.write_text("{}"); _, code = self.cli("location", "off"); self.assertIsNone(code)
         self.assertIn(["pkexec", m.HELPER, "admin", "location", "off"], self.calls())
         self.assertEqual(prefs.read_text(), 'user_pref("a.b", 1);\n')
@@ -494,6 +505,13 @@ class Window(Base):
             self.assertIn("by itself", m.session()["drop"]); self.assertTrue(w.unblockbtn.isVisibleTo(w))
             w.unblock(); spin(lambda: not w.busy); self.assertFalse(self.rules()); self.assertFalse(w.unblockbtn.isVisibleTo(w))
             w.fill_stats(); self.assertIn("by itself", w.stats_lbl.text())
+            # browser location: visible on the home screen, and one click switches it on
+            with mock.patch.object(m, "installed_browsers", lambda: {"firefox": "/x/firefox"}):
+                w.matchbtn.setVisible(True); w._home_sig = None; w.refresh_home(); self.assertIn("not hidden", w.matchbtn.text())
+                with mock.patch.object(QMessageBox, "exec", lambda q: None), mock.patch.object(QMessageBox, "information"), \
+                     mock.patch.object(QMessageBox, "clickedButton", lambda q: next(b for b in q.buttons() if b.text() == "Turn on")):
+                    w.matchbtn.click(); spin(lambda: m.settings()["match_location"] and "not hidden" not in w.matchbtn.text())
+                self.setting(match_location=False)
             # official app connected: No means nothing happens
             self.official(); n = len(self.calls())
             with mock.patch.object(QMessageBox, "exec", return_value=QMessageBox.No): w.go(self.a)

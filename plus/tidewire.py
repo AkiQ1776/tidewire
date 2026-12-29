@@ -1002,15 +1002,26 @@ def timezone(loc):
 
 
 def running_browsers():
-    """Which of BROWSERS are open right now."""
-    found = set()
+    """{open browser: the time zone it was started with, "" if none}."""
+    found = {}
     for p in Path("/proc").glob("[0-9]*/exe"):
-        try: parts = Path(os.readlink(p)).parts
+        try:
+            parts = Path(os.readlink(p)).parts
+            b = ("firefox" if parts[-1] in ("firefox", "firefox-bin") else
+                 "brave-origin" if "brave-origin-bin" in parts or parts[-1] == "brave-origin" else
+                 "brave" if parts[-1] == "brave" else None)
+            if not b or re.search(rb"\0(--type=|-contentproc)", p.with_name("cmdline").read_bytes()): continue
+            env = p.with_name("environ").read_bytes().split(b"\0")
         except OSError: continue                       # gone, or another user's
-        if parts[-1] in ("firefox", "firefox-bin"): found.add("firefox")
-        elif "brave-origin-bin" in parts or parts[-1] == "brave-origin": found.add("brave-origin")
-        elif parts[-1] == "brave": found.add("brave")
+        found[b] = next((v[3:].decode(errors="replace") for v in env if v.startswith(b"TZ=")), "")
     return found
+
+
+def matched_place():
+    """(city, time zone) the browsers are set to, or None."""
+    try: city, tz = re.fullmatch(r"# (.*)\nTZ=(.*)\n", TZFILE.read_text()).groups()
+    except (OSError, AttributeError): return None
+    return city, tz
 
 
 def installed_browsers():
@@ -1090,7 +1101,8 @@ def match_location(loc):
     if not settings()["match_location"]: return
     tz = timezone(loc)
     if not tz: return                                   # an own config of unknown place: keep the last one
-    new = f"TZ={tz}\n"; old = TZFILE.read_text() if TZFILE.exists() else ""
+    city = re.sub(r"[^\w .'-]", " ", loc["city"])         # a shell reads this file, so nothing else gets in
+    new = f"# {city}\nTZ={tz}\n"; old = TZFILE.read_text() if TZFILE.exists() else ""
     _atomic(TZFILE, new); write_starters(); write_firefox(loc["lat"], loc["lon"])
     if old != new and running_browsers():
         notify("Restart your browser", "It still has the previous location and time zone. Close it fully and open it again.")
@@ -1105,11 +1117,36 @@ def block_brave(on):
     helper("admin", "location", "on" if on else "off")
 
 
+BROWSER_NAMES = {"brave": "Brave", "brave-origin": "Brave Origin", "firefox": "Firefox"}
+
+
+def match_info():
+    """What the "Browser location" window says."""
+    has = [b for b in BROWSERS if b in installed_browsers()]
+    if not settings()["match_location"]:
+        return ("Websites can ask your browser where you are and read its time zone. That can give away your real "
+                "location, even with the VPN on.\n\nTurn this on to make them fit your VPN server:\n" + "\n".join(
+                    f"•  {BROWSER_NAMES[b]}: server's time zone, " +
+                    ("server's location" if b == "firefox" else "location hidden") for b in has) +
+                "\n\nYour PC's own clock and language stay the same." +
+                ("\nYou will be asked for your password once, for Brave." if any(b != "firefox" for b in has) else ""))
+    place = matched_place()
+    if not place: return "On. Your browsers will match after you connect to a server."
+    city, tz = place; now = running_browsers(); rows = []
+    for b in has:
+        if b != "firefox" and not BRAVE_POLICY.exists(): what = "⚠ can still share your real location. Turn this off and on again"
+        elif b in now and now[b] != tz: what = "⚠ close it fully and open it again to update it"
+        else: what = f"{city} time zone, " + (f"location shows {city}" if b == "firefox" else "location hidden")
+        rows.append(f"•  {BROWSER_NAMES[b]}: {what}")
+    return (f"Your browsers match your VPN server: {city}.\n\n" + "\n".join(rows) +
+            "\n\nIt follows you when you change servers. An open browser updates after you close and reopen it.")
+
+
 def set_match_location(on):
     """Turn location match on or off. Returns what to tell the user."""
     has = installed_browsers()
     if not on and "firefox" in running_browsers():
-        raise RuntimeError("Close Firefox first, then turn location match off.")
+        raise RuntimeError("Close Firefox first, then turn browser location off.")
     st = settings()
     if on:
         st["match_location"] = True; save_settings(st)
@@ -1120,7 +1157,7 @@ def set_match_location(on):
             try: block_brave(True)
             except RuntimeError as e:
                 raise RuntimeError(f"Time zone and Firefox are set, but Brave can still share your location.\n{e}")
-        return "Location match is on. Close your browsers fully and open them again."
+        return "Browser location is on. Close your browsers fully and open them again."
     block_brave(False)
     write_firefox()
     for b in BROWSERS:
@@ -1130,7 +1167,7 @@ def set_match_location(on):
     run(["systemctl", "--user", "daemon-reload"])
     TZFILE.unlink(missing_ok=True)
     st["match_location"] = False; save_settings(st)
-    return "Location match is off. Close your browsers fully and open them again."
+    return "Browser location is off. Close your browsers fully and open them again."
 
 
 def connect(loc, avoid_ip=None, proto=None, noborders=None):
@@ -1180,7 +1217,7 @@ def connect(loc, avoid_ip=None, proto=None, noborders=None):
         log_session(prev, "Rotating IP" if avoid_ip else "Reconnected" if prev["id"] == loc["id"] else "Switched server")
     teardown()
     try: match_location(target)
-    except (OSError, ValueError, RuntimeError) as e: notify("Location match failed", f"Your browsers may show another place. {e}")
+    except (OSError, ValueError, RuntimeError) as e: notify("Browser location failed", f"Your browsers may show another place. {e}")
     only = st["bypass_mode"] == "only"          # kill switch is armed before the tunnel comes up
     fw_apply([] if only else sites, connected=True, endpoints=servers, guard=sites if only else [])
     if proto == "wireguard":
@@ -2130,6 +2167,9 @@ def gui(minimized=False):
             self.exitwarn.setToolTip("Tidewire is on the server you picked, but the address Surfshark gives you there is\n"
                                      "registered in another country. Reconnecting may give you a different address.")
             for x in (self.status, self.sub, self.exitwarn, self.live, self.features): v.addWidget(x)
+            self.matchbtn = QPushButton(objectName="chip"); self.matchbtn.setVisible(bool(installed_browsers()))
+            self.matchbtn.setToolTip("Makes your browsers' location and time zone fit the VPN server.")
+            self.matchbtn.clicked.connect(self.open_match); v.addWidget(self.matchbtn, 0, Qt.AlignHCenter)
             self.unblockbtn = QPushButton("Unblock internet", objectName="chip"); self.unblockbtn.hide()
             self.unblockbtn.setToolTip("The kill switch is holding your internet because the VPN dropped.\n"
                                        "This gives up on the VPN and lets traffic out with your real IP.")
@@ -2213,6 +2253,8 @@ def gui(minimized=False):
                 if st[k]: feats.append(n)
             if st["bypass_sites"] or st["bypass_apps"]: feats.append("Bypasser")
             self.features.setText(" · ".join(feats))
+            place = matched_place() if st["match_location"] else None
+            self.matchbtn.setText("🌐  Browser location: " + (place[0] if place else "on" if st["match_location"] else "not hidden"))
             paused = self.paused_until > time.time()
             color = ACCENT if self.flowing else ("#d9a400" if self.busy or paused or self.connected else PAL["off"])
             if getattr(self, "_power_color", None) != color:
@@ -2233,6 +2275,13 @@ def gui(minimized=False):
                     b = QPushButton(e.split("=", 1)[0].strip() if "=" in e else e[:18], objectName="chip")
                     b.setToolTip(e); b.clicked.connect(lambda _=0, e=e: run_shortcut(e)); self.shortrow.addWidget(b)
                 self.shortrow.addStretch()
+
+        def open_match(self):
+            on = settings()["match_location"]
+            q = QMessageBox(self); q.setWindowTitle("Browser location"); q.setText(match_info())
+            act = q.addButton("Turn off" if on else "Turn on", QMessageBox.AcceptRole)
+            q.setDefaultButton(q.addButton("Close", QMessageBox.RejectRole)); q.exec()
+            if q.clickedButton() is act: self.bg("msg", lambda: set_match_location(not on))
 
         # ---- picker
         def build_picker(self):
@@ -2421,11 +2470,11 @@ def gui(minimized=False):
             chk("allow_lan", "Allow LAN while the kill switch blocks", f)
             chk("invisible_lan", "Invisible on LAN", f, "Other devices on your local network can't reach this PC. Needs the root helper.")
             chk("cleanweb", "CleanWeb / Threat protection", f, "Blocks ads, trackers and malware domains (Mullvad blocking DNS, encrypted).")
-            chk("match_location", "Browsers match the server's location", f,
-                "Brave, Brave Origin and Firefox use the server's time zone. Firefox reports the server's position,\n"
-                "Brave reports none. Applies when a browser starts. Brave needs the root helper and a password.")
             self.w["custom_dns"] = QLineEdit(placeholderText="e.g. 1.1.1.1, 9.9.9.9 (empty = Surfshark DNS)")
             f.addRow("Custom DNS", self.w["custom_dns"])
+
+            f = box("Browser location", "Makes your browsers' location and time zone fit the VPN server.")
+            lb = QPushButton("Browser location…", objectName="chip"); lb.clicked.connect(self.open_match); f.addRow(lb)
 
             f = box("Bypasser", "WireGuard only.")
             self.w["bypass_mode"] = QComboBox()
@@ -2568,9 +2617,7 @@ def gui(minimized=False):
             if st["bypass_apps"]: needs.append("app bypass")
             if needs and not helper_installed():
                 QMessageBox.information(self, "Tidewire", f"{', '.join(needs)} need the root helper. Install it below.")
-            match = st["match_location"]; st["match_location"] = settings()["match_location"]
             save_settings(st); set_autostart(st["launch_at_login"])
-            if match != st["match_location"]: self.bg("msg", lambda: set_match_location(match))
             if self.cu.text().strip() and (self.cp.text() or creds()[1]):
                 _write_private(CREDS, json.dumps({"user": self.cu.text().strip(), "pass": self.cp.text() or creds()[1]}))
                 self.load_settings_page()
@@ -2982,7 +3029,7 @@ def gui(minimized=False):
             if tag == "refresh" and isinstance(res, list) and res:
                 self.locs = res; self.refresh_home(); self.redraw_maps(); return
             if tag == "msg":
-                QMessageBox.information(self, "Tidewire", str(res)); self.load_settings_page(); return
+                QMessageBox.information(self, "Tidewire", str(res)); self.load_settings_page(); self.refresh_home(); return
             if tag == "fwcheck":
                 if isinstance(res, Exception):
                     QMessageBox.warning(self, "Tidewire", f"{res}\n\nIf you have no internet, run: tidewire unblock")
