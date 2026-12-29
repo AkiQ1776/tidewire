@@ -569,7 +569,7 @@ def official_autostart_off():
 
 
 def take_over(stop_autostart=False):
-    """Close the official app and wait until its tunnel is gone. Only ever called after the user said yes."""
+    """Close the official app and wait until its tunnel is gone."""
     if stop_autostart: official_autostart_off()
     run(["pkill", "-x", "-u", str(os.getuid()), "surfshark"], 5)
     start = time.monotonic()
@@ -2967,7 +2967,8 @@ def gui(minimized=False):
             m.addAction(self.tray_toggle); self.recent_menu = m.addMenu("Recent servers")
             pm = m.addMenu("Pause")
             for mins in (5, 15, 30, 60): pm.addAction(f"{mins} minutes", lambda m=mins: self.pause(m))
-            m.addAction("Show", self.showNormal); m.addSeparator(); m.addAction("Quit", self.quit)
+            m.addAction("Show", self.showNormal); m.addSeparator()
+            m.addAction("Restart", self.restart); m.addAction("Quit", self.quit)
             self.tray.setContextMenu(m)
             self.tray.activated.connect(lambda r: self.setVisible(not self.isVisible()) if r == QSystemTrayIcon.Trigger else None)
             self.tray.show()
@@ -3029,11 +3030,13 @@ def gui(minimized=False):
                 self.restart()
 
         def restart(self):
+            """Start the app afresh; the VPN isn't touched. It replaces its own process, because a new one would be
+            closed together with this one when systemd runs the app."""
+            if self.busy: QTimer.singleShot(500, self.restart); return      # let a connect or disconnect finish
             from PySide6.QtNetwork import QLocalServer
-            from PySide6.QtCore import QProcess
             for srv in QApplication.instance().findChildren(QLocalServer): srv.close()
-            QProcess.startDetached(sys.executable, [os.path.abspath(sys.argv[0])] + [a for a in sys.argv[1:] if a != "--minimized"])
-            self.quit()
+            self.tray.hide(); QApplication.processEvents()
+            os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0])] + ([] if self.isVisible() else ["--minimized"]))
 
         def load_cred_lbl(self):
             u, p = creds(); ok = bool(u and p)
@@ -3433,7 +3436,7 @@ def gui(minimized=False):
     sys.exit(app.exec())
 
 
-# UI translations: {language: {English text: translated text}}. Generated; see README → Translations.
+# UI translations: {language: {English text: translated text}}.
 TRANSLATIONS = {
     "de": {
         "(add apps in Settings → Bypasser)": "(Apps unter Einstellungen → Bypasser hinzufügen)",
@@ -3528,6 +3531,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "Probleme mit der App selbst.",
         "Protocol": "Protokoll",
         "Quit": "Beenden",
+        "Restart": "Neu starten",
         "Recent": "Zuletzt",
         "Recent servers": "Letzte Server",
         "Reconnect now to apply the changes?": "Jetzt neu verbinden, um die Änderungen anzuwenden?",
@@ -3683,6 +3687,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "Problemas con la propia app.",
         "Protocol": "Protocolo",
         "Quit": "Salir",
+        "Restart": "Reiniciar",
         "Recent": "Reciente",
         "Recent servers": "Servidores recientes",
         "Reconnect now to apply the changes?": "¿Reconectar ahora para aplicar los cambios?",
@@ -3838,6 +3843,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "Problèmes liés à l'appli elle-même.",
         "Protocol": "Protocole",
         "Quit": "Quitter",
+        "Restart": "Redémarrer",
         "Recent": "Récents",
         "Recent servers": "Serveurs récents",
         "Reconnect now to apply the changes?": "Se reconnecter maintenant pour appliquer les changements ?",
@@ -3993,6 +3999,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "このアプリ自体の問題。",
         "Protocol": "プロトコル",
         "Quit": "終了",
+        "Restart": "再起動",
         "Recent": "最近",
         "Recent servers": "最近のサーバー",
         "Reconnect now to apply the changes?": "変更を適用するために今すぐ再接続しますか？",
@@ -4148,6 +4155,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "앱 자체의 문제입니다.",
         "Protocol": "프로토콜",
         "Quit": "종료",
+        "Restart": "다시 시작",
         "Recent": "최근",
         "Recent servers": "최근 서버",
         "Reconnect now to apply the changes?": "변경 사항을 적용하려면 지금 다시 연결할까요?",
@@ -4303,6 +4311,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "Problemas com o próprio app.",
         "Protocol": "Protocolo",
         "Quit": "Sair",
+        "Restart": "Reiniciar",
         "Recent": "Recente",
         "Recent servers": "Servidores recentes",
         "Reconnect now to apply the changes?": "Reconectar agora para aplicar as alterações?",
@@ -4458,6 +4467,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "此应用本身的问题。",
         "Protocol": "协议",
         "Quit": "退出",
+        "Restart": "重新启动",
         "Recent": "最近",
         "Recent servers": "最近的服务器",
         "Reconnect now to apply the changes?": "现在重新连接以应用更改吗？",
@@ -4613,6 +4623,7 @@ TRANSLATIONS = {
         "Problems with this app itself.": "此應用程式本身的問題。",
         "Protocol": "通訊協定",
         "Quit": "結束",
+        "Restart": "重新啟動",
         "Recent": "最近",
         "Recent servers": "最近的伺服器",
         "Reconnect now to apply the changes?": "現在重新連線以套用變更嗎？",

@@ -785,7 +785,7 @@ def gui():
             m = QMenu(); self.tray_toggle = QAction("Connect", self, triggered=self.toggle)
             m.addAction(self.tray_toggle); self.recent_menu = m.addMenu("Recent servers")
             m.addAction("Show", self.showNormal)
-            m.addSeparator(); m.addAction("Quit", self.quit)
+            m.addSeparator(); m.addAction("Restart", self.restart); m.addAction("Quit", self.quit)
             self.tray.setContextMenu(m)
             self.tray.activated.connect(lambda r: self.setVisible(not self.isVisible())
                                         if r == QSystemTrayIcon.Trigger else None)
@@ -844,6 +844,15 @@ def gui():
 
         def quit(self):
             self.tray.hide(); QApplication.quit()
+
+        def restart(self):
+            """Start the app afresh; the VPN isn't touched. It replaces its own process, because a new one would be
+            closed together with this one when systemd runs the app."""
+            if self.busy: QTimer.singleShot(500, self.restart); return      # let a connect or disconnect finish
+            from PySide6.QtNetwork import QLocalServer
+            for srv in QApplication.instance().findChildren(QLocalServer): srv.close()
+            self.tray.hide(); QApplication.processEvents()
+            os.execv(sys.executable, [sys.executable, os.path.abspath(sys.argv[0])])
 
         # -- actions
         def toggle(self):

@@ -613,6 +613,12 @@ class Window(Base):
                 self.assertEqual(got["boxes"], ["Vivaldi (your browser)", "Firefox"])
                 self.assertEqual(m.settings()["match_browsers"], ["firefox", "vivaldi"]); spin(lambda: "not hidden" not in w.matchbtn.text())
                 self.setting(match_location=False)
+            # Restart in the tray replaces this process, but only once a running connect is done
+            again = next(x for x in w.tray.contextMenu().actions() if x.text() == "Restart")
+            with mock.patch.object(m.os, "execv") as ran:
+                w.busy = True; again.trigger(); self.assertFalse(ran.called); w.busy = False; spin(lambda: ran.called)
+                self.assertEqual(ran.call_args[0][1][0], sys.executable); self.assertNotIn("--minimized", ran.call_args[0][1])
+            w.tray.show()
             # official app connected: No means nothing happens
             self.official(); n = len(self.calls())
             with mock.patch.object(QMessageBox, "exec", return_value=QMessageBox.No): w.go(self.a)
