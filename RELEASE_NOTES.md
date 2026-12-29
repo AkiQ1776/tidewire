@@ -3,6 +3,7 @@
 **Browser location** (the button on the home screen, or `tidewire location on`). Off by default. It keeps your browsers from giving away where you are.
 
 - The home screen names the browser you use and says whether it gives your location away.
+- **Test** opens a page in your browser and shows whether it works there. The page stays on your PC.
 - Works with Brave, Brave Origin, Chrome, Chromium, Edge, Vivaldi, Firefox and LibreWolf. You choose which ones. Flatpak versions get the time zone; see the README for the limits.
 - Browsers start with the VPN server's time zone. Firefox and LibreWolf show the server's location, the others show none. The computer's own clock and language stay as they are.
 - It follows the server you connect to. An open browser keeps the old place until you close and reopen it; Tidewire tells you when.

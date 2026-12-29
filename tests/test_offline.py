@@ -85,6 +85,7 @@ def load():
 
 m = load()
 REAL_NAMES_WORK, REAL_GET = m.names_work, m._get
+REAL_CONNECT, REAL_ADDR = socket.create_connection, socket.getaddrinfo
 
 
 def server(i, city, cc, kind="generic"):
@@ -476,6 +477,31 @@ class Location(Base):
         self.assertEqual(m.browser_state("firefox"), "New York time zone, location shows New York")
         m.match_location({**self.tokyo, "city": "x\nexit 1;`y`$(z)"}); self.assertEqual(self.start("firefox"), "firefox Asia/Tokyo")
         self.assertEqual(len(m.TZFILE.read_text().splitlines()), 2)
+
+    def test_the_browser_test(self):
+        """A stand-in for the browser loads the page and answers; the real ones do it in browser_check.py."""
+        import re, urllib.request
+        self.policy("brave"); self.setting(match_location=True); m.match_location(self.ny); seen = {}
+        def browser(answer):
+            def opener(b, url):
+                def go():
+                    seen["page"] = urllib.request.urlopen(url).read().decode()
+                    for bad in (url[:-3], url.rsplit("/", 1)[0] + "/"):
+                        with self.assertRaises(OSError): urllib.request.urlopen(bad)
+                    seen["said"] = urllib.request.urlopen(url, json.dumps(answer).encode()).read().decode()
+                threading.Thread(target=go, daemon=True).start()
+            return opener
+        with mock.patch.object(socket, "create_connection", REAL_CONNECT), mock.patch.object(socket, "getaddrinfo", REAL_ADDR):
+            for b, answer, good in (("brave-origin", {"tz": "America/New_York", "permission": "denied"}, True),
+                                    ("brave-origin", {"tz": "Europe/Paris", "permission": "denied"}, False),
+                                    ("brave-origin", {"tz": "America/New_York", "permission": "prompt"}, False),
+                                    ("firefox", {"tz": "America/New_York", "permission": "granted", "lat": 40.71, "lon": -74.0}, True),
+                                    ("firefox", {"tz": "America/New_York", "permission": "granted", "lat": 48.8, "lon": 2.3}, False),
+                                    ("firefox", {"tz": "America/New_York", "permission": "prompt", "error": 1}, True)):
+                ok, text = m.test_browser(b, browser(answer), 10); self.assertEqual(ok, good, (b, answer, text)); self.assertEqual(seen["said"], text)
+                self.assertNotIn("48.8", text); self.assertIn("if (true" if b == "firefox" else "if (false", seen["page"])
+            with self.assertRaises(RuntimeError): m.test_browser("brave", lambda *a: None, 0.1)
+        self.setting(match_location=False); _, code = self.cli("location", "test"); self.assertIn("Turn this on", code)
 
     def test_reopening_clears_the_warning(self):
         self.policy("brave"); self.setting(match_location=True); m.match_location(self.ny); self.open = {"brave-origin": time.time() + 5}

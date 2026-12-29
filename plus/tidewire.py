@@ -21,6 +21,7 @@ CLI:  tidewire                  open the GUI (--minimized to start in the tray)
       tidewire stats            usage statistics
       tidewire location         what websites can learn from your browser
       tidewire location on [browser...] | off   make your browsers fit the VPN server
+      tidewire location test    open a page in your browser and check what it really shows
 """
 import hashlib, ipaddress, json, math, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request, zipfile
 from pathlib import Path
@@ -1270,6 +1271,82 @@ def match_info(mine=None):
     return f"Your browser, {name}, is set to match your VPN server: {place[0]}."
 
 
+TEST_PAGE = """<!doctype html><meta charset="utf-8"><title>Tidewire browser test</title>
+<style>body{font:18px/1.6 sans-serif;max-width:34em;margin:12vh auto;padding:0 1em;background:#14161a;color:#e6e6e6;white-space:pre-line}</style>
+<body>Testing…<script>
+(async () => {
+  const out = {tz: Intl.DateTimeFormat().resolvedOptions().timeZone};
+  try { out.permission = (await navigator.permissions.query({name: "geolocation"})).state; } catch (e) {}
+  if (ASK && out.permission !== "denied") {
+    document.body.textContent = "Your browser asks if this page may know your location. Click Allow.\\n\\nIt gets the VPN server's location, not yours, and this page stays on your PC.";
+    await new Promise(r => navigator.geolocation.getCurrentPosition(
+      p => { out.lat = p.coords.latitude; out.lon = p.coords.longitude; r(); }, e => { out.error = e.code; r(); }, {timeout: 60000}));
+  }
+  const r = await fetch(location.href, {method: "POST", body: JSON.stringify(out)});
+  document.body.textContent = (await r.text()) + "\\n\\nYou can close this tab.";
+})();
+</script>"""
+
+
+def test_verdict(browser, got):
+    """(works, text) from what the test page saw in this browser."""
+    x = BROWSERS[browser]; city, tz = matched_place() or ("", ""); lines = []; ok = True
+    def line(good, text):
+        nonlocal ok
+        ok = ok and good; lines.append(("✓ " if good else "⚠ ") + text)
+    if "librewolf" in browser: line(True, "Time zone: hidden by LibreWolf")
+    elif got.get("tz") == tz: line(True, f"Time zone: {city}")
+    else: line(False, "Time zone: not the VPN server's")
+    if x["profiles"]:
+        want = next((re.search(r'lat\\?": *(-?[\d.]+), *\\?"lng\\?": *(-?[\d.]+)', t) for p in firefox_profiles(browser)
+                     if is_ours(p / "user.js") for t in [(p / "user.js").read_text()]), None)
+        at = got.get("lat"), got.get("lon")
+        if None in at:
+            line(got.get("error") in (None, 1), "Location: refused, so this page got none" if got.get("error") in (None, 1) else "Location: no answer")
+        else: line(bool(want) and all(abs(a - float(b)) < 0.01 for a, b in zip(at, want.groups())), f"Location: {city}" if want and
+                   all(abs(a - float(b)) < 0.01 for a, b in zip(at, want.groups())) else "Location: not the VPN server's")
+    elif x["policy"]: line(got.get("permission") == "denied", "Location: hidden" if got.get("permission") == "denied" else "Location: websites can ask for it")
+    else: line(got.get("permission") == "denied", "Location: " + ("hidden" if got.get("permission") == "denied" else "websites can ask for it, choose Block"))
+    return ok, "\n".join([f"It works in {x['name']}." if ok else f"Not right yet in {x['name']}.", "", *lines,
+                          *(["", "Close the browser fully, open it again and repeat the test."] if any(
+                              l.startswith("⚠") and "choose Block" not in l for l in lines) else [])])
+
+
+def open_in(browser, url):
+    if browser in FLATPAKS: cmd = ["flatpak", "run", browser, url]
+    else:
+        ours = [f for f in starter_files(browser)[0].values() if is_ours(f)]
+        cmd = [str(ours[0]) if ours else next(iter(programs(browser).values())), url]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def test_browser(browser, opener=open_in, wait=90):
+    """Show a page from this PC in the browser and look at what it sees. Nothing leaves the PC or is kept."""
+    import http.server, secrets
+    name = BROWSERS[browser]["name"]; path = "/" + secrets.token_urlsafe(16); done = threading.Event(); result = []
+    page = TEST_PAGE.replace("ASK", "true" if BROWSERS[browser]["profiles"] else "false").encode()
+    class Page(http.server.BaseHTTPRequestHandler):
+        timeout = 10
+        def answer(self, code, body=b"", kind="text/html"):
+            self.send_response(code); self.send_header("Content-Type", kind + "; charset=utf-8"); self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_GET(self): self.answer(200, page) if self.path == path else self.answer(404)
+        def do_POST(self):
+            size = self.headers.get("Content-Length", "")
+            if self.path != path or not size.isdigit() or int(size) > 2000: return self.answer(404)
+            try: res = test_verdict(browser, dict(json.loads(self.rfile.read(int(size)))))
+            except (ValueError, TypeError): return self.answer(400)
+            self.answer(200, res[1].encode(), "text/plain"); result.append(res); done.set()
+        def log_message(self, *a): pass
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page) as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            opener(browser, f"http://127.0.0.1:{srv.server_port}{path}")
+            if not done.wait(wait): raise RuntimeError(f"{name} didn't answer. If a tab opened there, look for a question in it, then test again.")
+        finally: srv.shutdown()
+    return result[0]
+
+
 def match_button(mine):
     """The button on the home screen."""
     b, name = mine; place = matched_place()
@@ -1856,6 +1933,11 @@ def _cli(argv):
         import shlex
         launch_bypassed(shlex.join(argv[1:]))
         print("Launched " + ("through" if settings()["bypass_mode"] == "only" else "outside") + " the VPN")
+    elif cmd == "location" and argv[1:] == ["test"]:
+        b, name = your_browser()
+        if b not in chosen_browsers() or not matched_place(): sys.exit(match_info((b, name)))
+        ok, text = test_browser(b); print(text)
+        if not ok: sys.exit(1)
     elif cmd == "location" and (len(argv) == 1 or argv[1] == "on" or argv[1:] == ["off"]):
         bad = [b for b in argv[2:] if b not in installed_browsers()]
         if bad: sys.exit(f"Not found here: {', '.join(bad)}. You have: {', '.join(installed_browsers()) or 'none that work with this'}")
@@ -2440,6 +2522,10 @@ def gui(minimized=False):
                 p.clicked.connect(lambda: (d.accept(), self.bg("msg", lambda n=names(): set_match_location(n))))
             if has: button("Save" if chosen else "Turn on", lambda: [b for b, c in boxes.items() if c.isChecked()])
             if chosen: button("Turn off", lambda: [])
+            if mine[0] in chosen and matched_place():
+                p = QPushButton(f"Test {mine[1]}", objectName="chip"); row.insertWidget(1, p)
+                p.setToolTip("Opens a page in your browser that shows what websites can see. The page stays on your PC.")
+                p.clicked.connect(lambda: (d.accept(), self.bg("tested", lambda: test_browser(mine[0]))))
             close = QPushButton("Close", objectName="chip"); close.clicked.connect(d.reject); row.addWidget(close); close.setDefault(True)
             width = max(340, min(460, self.width() - 20))       # wrapped text only gets its full height at a known width
             d.setFixedSize(width, v.totalHeightForWidth(width)); d.exec()
@@ -3192,6 +3278,9 @@ def gui(minimized=False):
             if tag == "msg":
                 QMessageBox.information(self, "Tidewire", str(res)); self.load_settings_page()
                 self.mine_at = 0; self.refresh_home(); return
+            if tag == "tested":
+                (QMessageBox.information if isinstance(res, tuple) and res[0] else QMessageBox.warning)(
+                    self, "Tidewire", res[1] if isinstance(res, tuple) else str(res)); return
             if tag == "browser":
                 if isinstance(res, tuple): self.mine = res[0]; self.matchbtn.setText("🌐  " + res[1])
                 return

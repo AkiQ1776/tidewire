@@ -20,7 +20,7 @@ A small, unofficial client for Surfshark on Linux.
 
 ### Your browser matches the VPN
 
-Tidewire finds out which browser you use and tells you whether it gives your real location away. [How it works](#browser-location)
+Tidewire finds out which browser you use and tells you whether it gives your real location away. One click tests it in the browser itself. [How it works](#browser-location)
 
 <img src="docs/browser.png" width="460" alt="Browser location window: Brave and Firefox match Tokyo">
 
@@ -150,7 +150,9 @@ Websites can ask your browser where you are and read its time zone, even with th
 | Brave, Brave Origin, Chrome, Chromium, Edge, Vivaldi | VPN server's | Hidden |
 | The same browsers from Flatpak | VPN server's | Firefox and LibreWolf: VPN server's. Others: **not hidden**, choose Block when a website asks |
 
-Close and reopen the browser after changing servers. In a terminal: `tidewire location`, `tidewire location on [browser...]`, `tidewire location off`.
+Close and reopen the browser after changing servers. To see whether it works, click **Test** in the same window: a page opens in your browser and shows what websites can see there. The page stays on your PC.
+
+In a terminal: `tidewire location`, `tidewire location test`, `tidewire location on [browser...]`, `tidewire location off`.
 
 To use a Surfshark Dedicated IP, download its WireGuard config from the website and choose **⋮ → Add dedicated IP…**.
 

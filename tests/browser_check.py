@@ -47,7 +47,7 @@ def load(name, path):
     sys.dont_write_bytecode = True; mod.__spec__.loader.exec_module(mod); return mod
 
 
-def visit(browser, home, policies, url):
+def visit(browser, home, policies, url, done=lambda: Site.got is not None):
     """Open the page the way Tidewire makes the browser start and return what the page saw."""
     Site.got = None; prof = home / "profiles" / browser; flat = browser in m.FLATPAKS
     if flat:                                            # the zone comes from the override file, checked on its own
@@ -65,7 +65,7 @@ def visit(browser, home, policies, url):
     p = subprocess.Popen([*box, *cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     os.environ["HOME"] = str(home); os.environ["XDG_RUNTIME_DIR"] = str(home / "run")
     end = time.time() + 75; port = prof / "DevToolsActivePort"; opened = bool(m.BROWSERS[browser]["profiles"])
-    while Site.got is None and p.poll() is None and time.time() < end:
+    while not done() and p.poll() is None and time.time() < end:
         time.sleep(0.2)
         if not opened and port.exists() and port.read_text().strip():
             req = urllib.request.Request(f"http://127.0.0.1:{port.read_text().split()[0]}/json/new?{url}", method="PUT")
@@ -138,6 +138,12 @@ try:
                 check("reports the server's position", abs(g.get("lat", 999) - loc["lat"]) < 0.01 and abs(g.get("lon", 999) - loc["lon"]) < 0.01)
             elif x["policy"]: check("location blocked", got["permission"] == "denied" and got["geo"] == {"error": 1})
             else: print("   location not covered; a website gets:", got["permission"])
+            answer = []; stop = threading.Event()             # the app's own "Test" button, in the real browser
+            def opener(b, address): threading.Thread(target=visit, args=(b, home, after, address, stop.is_set)).start()
+            try: answer = m.test_browser(b, opener, 40)
+            except RuntimeError as e: answer = (False, str(e))
+            stop.set(); time.sleep(1); right = answer[0] if x["profiles"] or x["policy"] else "✓ Time zone" in answer[1]
+            check("the app's test: " + answer[1].replace("\n", " "), right)
             if NET:
                 check("website sees the VPN address", got["ip"] == vpn["ip"])
                 ice = [c for c in got["ice"] if c]            # Firefox ends the list with an empty one
