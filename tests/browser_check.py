@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Location match in the real, installed browsers: python3 tests/browser_check.py [--net]
+"""Browser location in the real browsers: python3 tests/browser_check.py [--net] [folder of unpacked packages]
 
 Headless, with throwaway profiles in a throwaway home: your own browsers, settings and policies are not touched.
+The folder may hold browsers that aren't installed: one unpacked .deb or .rpm per subfolder.
 --net also checks for leaks over the internet, and only runs while a Tidewire tunnel is up. It compares addresses
 and never prints one.
 """
@@ -47,46 +48,71 @@ def load(name, path):
 
 
 def visit(browser, home, policies, url):
-    """Open the page with the start script Tidewire wrote and return what the page saw."""
-    Site.got = None; prof = home / "profiles" / browser
-    script = str(home / ".local" / "bin" / browser)
-    if browser == "firefox": cmd = [script, "--headless", "--no-remote", "--profile", str(FIREFOX), url]
-    else: cmd = [script, "--headless=new", "--no-first-run", "--disable-gpu", f"--user-data-dir={prof}", url]
-    if browser == "brave-origin": cmd.insert(1, "--remote-debugging-port=0")   # a new profile opens a welcome page instead
-    p = subprocess.Popen(["bwrap", "--dev-bind", "/", "/", "--ro-bind", str(policies), "/etc/brave/policies/managed",
-                          "--die-with-parent", "--unshare-pid", "--proc", "/proc", *cmd], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-    end = time.time() + 75
-    port = prof / "DevToolsActivePort"; opened = browser != "brave-origin"
+    """Open the page the way Tidewire makes the browser start and return what the page saw."""
+    Site.got = None; prof = home / "profiles" / browser; flat = browser in m.FLATPAKS
+    if flat:                                            # the zone comes from the override file, checked on its own
+        zone = re.search("^TZ=(.*)$", (home / ".local/share/flatpak/overrides" / browser).read_text(), re.M)[1]
+        cmd = ["flatpak", "run", f"--env=TZ={zone}", f"--filesystem={home}", browser]
+        os.environ["HOME"] = str(REAL_HOME); os.environ["XDG_RUNTIME_DIR"] = REAL_RUN
+    else:
+        name = next(iter(m.programs(browser))); text = (home / ".local/bin" / name).read_text(); assert m.OURS in text
+        cmd = [str(home / ".local/bin" / name)]
+    if m.BROWSERS[browser]["profiles"]: cmd += ["--headless", "--no-remote", "--profile", str(FIREFOX[browser]), url]
+    else: cmd += ["--headless=new", "--no-first-run", "--disable-gpu", "--no-default-browser-check", "--remote-debugging-port=0",
+                  f"--user-data-dir={prof}", "about:blank"]          # some open a welcome page first, so the test opens its own tab
+    box = [] if flat else ["bwrap", "--dev-bind", "/", "/", "--overlay-src", "/etc", "--overlay-src", str(policies), "--tmp-overlay", "/etc",
+                           "--die-with-parent", "--unshare-pid", "--proc", "/proc"]
+    p = subprocess.Popen([*box, *cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    os.environ["HOME"] = str(home); os.environ["XDG_RUNTIME_DIR"] = str(home / "run")
+    end = time.time() + 75; port = prof / "DevToolsActivePort"; opened = bool(m.BROWSERS[browser]["profiles"])
     while Site.got is None and p.poll() is None and time.time() < end:
         time.sleep(0.2)
         if not opened and port.exists() and port.read_text().strip():
             req = urllib.request.Request(f"http://127.0.0.1:{port.read_text().split()[0]}/json/new?{url}", method="PUT")
             try: urllib.request.urlopen(req, timeout=5).close(); opened = True
             except OSError: pass
+    seen = (browser in m.running_browsers(), m.outdated(browser))
     try: os.killpg(p.pid, signal.SIGTERM)
     except OSError: pass
-    p.wait(); return Site.got
+    p.wait()
+    if Site.got: Site.got["seen"] = seen
+    return Site.got
 
 
 home = Path(tempfile.mkdtemp(prefix="tidewire-browsers-"))
+REAL_HOME, REAL_RUN = Path.home(), os.environ.get("XDG_RUNTIME_DIR", "")
 try:
+    extra = next((Path(a).resolve() for a in sys.argv[1:] if not a.startswith("-")), None)
     real_path = os.environ["PATH"]; own = Path.home() / ".local/bin"
     clusters = Path.home() / ".cache/tidewire/clusters.json"
-    os.environ["PATH"] = os.pathsep.join([str(home / ".local/bin")] + [d for d in real_path.split(":") if d != str(own)])
-    for k in [k for k in os.environ if k.startswith(("XDG_", "DBUS_", "WAYLAND", "DISPLAY", "TZ", "PYTHON"))]: del os.environ[k]
-    (home / "run").mkdir(mode=0o700)
+    os.environ["PATH"] = os.pathsep.join([str(home / ".local/bin"), str(home / "extra")] + [d for d in real_path.split(":") if d != str(own)])
+    for k in [k for k in os.environ if k.startswith(("XDG_", "WAYLAND", "DISPLAY", "TZ", "PYTHON"))]: del os.environ[k]
+    (home / "run").mkdir(mode=0o700); (home / "extra").mkdir()
     os.environ.update(HOME=str(home), XDG_RUNTIME_DIR=str(home / "run"), TIDEWIRE_TEST="1")
-    m = load("tidewire", ROOT / "plus/tidewire.py"); h = load("tidewire_helper", ROOT / "plus/tidewire-helper")
+    m = load("tidewire", ROOT / "plus/tidewire.py")
+    m.FLATPAK_DIRS[1] = REAL_HOME / ".local/share/flatpak"
+    for pkg in sorted(extra.iterdir()) if extra else ():        # each program, under the name its package gives it
+        for link in (pkg / "usr/bin").glob("*"):
+            target = pkg / str(os.readlink(link)).lstrip("/") if link.is_symlink() else link
+            for b, x in m.BROWSERS.items():
+                big = next((f for f in pkg.rglob("*") if x["exe"] and re.search(x["exe"] + "$", str(f)) and f.is_file() and f.stat().st_size > 5e7), None)
+                if link.name in x["programs"] and big and not shutil.which(link.name):
+                    f = home / "extra" / link.name; f.write_text(f'#!/bin/sh\nexec "{big}" "$@"\n'); f.chmod(0o755)
     for d in (m.CFG, m.CACHE, m.DATA): d.mkdir(parents=True, exist_ok=True)
     m.notify = lambda *a: None
     shutil.copy(clusters, m.CACHE / "clusters.json")
-    st = m.settings(); st["match_location"] = True; m.save_settings(st)
-    FIREFOX = home / ".config/mozilla/firefox/test"; FIREFOX.mkdir(parents=True); (FIREFOX / "prefs.js").write_text("")
-    (FIREFOX / "user.js").write_text('user_pref("geo.prompt.testing", true);\nuser_pref("geo.prompt.testing.allow", true);\n')
-    before, after = home / "before", home / "after"
-    shutil.copytree("/etc/brave/policies/managed", before, ignore=shutil.ignore_patterns("tidewire*"))
-    shutil.copytree(before, after); h.BRAVE_POLICY = str(after / "tidewire-location.json"); h.location(True)
+    already = m.running_browsers()                      # your own open browsers would be mistaken for the test's
+    has = m.installed_browsers(); print("Browsers:", ", ".join(has))
+    st = m.settings(); st.update(match_location=True, match_browsers=has); m.save_settings(st)
+    FIREFOX = {}
+    for b in has:
+        if not m.BROWSERS[b]["profiles"]: continue
+        FIREFOX[b] = f = home / m.BROWSERS[b]["profiles"][0] / "test"; f.mkdir(parents=True); (f / "prefs.js").write_text("")
+        (f / "user.js").write_text('user_pref("geo.prompt.testing", true);\nuser_pref("geo.prompt.testing.allow", true);\n')
+    after = home / "after"
+    for dirs in m.POLICY_DIRS.values():                 # next to the policies this PC already has
+        for d in dirs:
+            f = after / d / "policies/managed/tidewire-location.json"; f.parent.mkdir(parents=True); f.write_text('{"DefaultGeolocationSetting": 2}\n')
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site); threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://localhost:{srv.server_port}/"
     if NET:
@@ -99,19 +125,19 @@ try:
     def check(name, ok):
         global bad
         bad += not ok; print("  ", "ok  " if ok else "FAIL", name)
-    if not NET:
-        got = visit("brave", home, before, url) if m.match_location(m.find(locs, "Tokyo")) is None else None
-        print("Brave without our policy asks for permission:", got and got["permission"])
     for city, tz in (("Tokyo", "Asia/Tokyo"), ("Seattle", "America/Los_Angeles"))[:1 if NET else 2]:
         loc = m.find(locs, city); m.match_location(loc)
-        for b in m.installed_browsers():
-            got = visit(b, home, after, url); print(f"{b}, server in {city}")
+        for b in has:
+            x = m.BROWSERS[b]; got = visit(b, home, after, url); print(f"{x['name']}, server in {city}")
             if not got: check("page answered", False); continue
-            check(f"time zone {tz}", got["tz"] == tz)
-            if b == "firefox":
+            if b == "librewolf": check("time zone hidden by LibreWolf itself", got["tz"] in ("UTC", "Atlantic/Reykjavik"))
+            else: check(f"time zone {tz}", got["tz"] == tz)
+            if b not in already: check("recognised while open, and up to date", got["seen"] == (True, False))
+            if x["profiles"]:
                 g = got["geo"] if isinstance(got["geo"], dict) else {}
                 check("reports the server's position", abs(g.get("lat", 999) - loc["lat"]) < 0.01 and abs(g.get("lon", 999) - loc["lon"]) < 0.01)
-            else: check("location blocked", got["permission"] == "denied" and got["geo"] == {"error": 1})
+            elif x["policy"]: check("location blocked", got["permission"] == "denied" and got["geo"] == {"error": 1})
+            else: print("   location not covered; a website gets:", got["permission"])
             if NET:
                 check("website sees the VPN address", got["ip"] == vpn["ip"])
                 ice = [c for c in got["ice"] if c]            # Firefox ends the list with an empty one

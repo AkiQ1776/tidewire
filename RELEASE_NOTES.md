@@ -2,8 +2,9 @@
 
 **Browser location** (the button on the home screen, or `tidewire location on`). Off by default. It keeps your browsers from giving away where you are.
 
-- Brave, Brave Origin and Firefox start with the VPN server's time zone. The computer's own clock and language stay as they are.
-- Firefox reports the server's position to websites you allow. In Brave, websites get no position.
+- The home screen names the browser you use and says whether it gives your location away.
+- Works with Brave, Brave Origin, Chrome, Chromium, Edge, Vivaldi, Firefox and LibreWolf. You choose which ones. Flatpak versions get the time zone; see the README for the limits.
+- Browsers start with the VPN server's time zone. Firefox and LibreWolf show the server's location, the others show none. The computer's own clock and language stay as they are.
 - It follows the server you connect to. An open browser keeps the old place until you close and reopen it; Tidewire tells you when.
 - The root helper changed: click **Install / update root helper** once.
 
@@ -26,7 +27,7 @@ The Windows edition is removed. Protection still ends when you restart the compu
 Fingerprints (SHA-256) of the root helper files:
 
 ```
-19fb5c10637fbf675b6f94ace6dfccc652294dcdd0e3620ccba58ba75d96ec23  tidewire-helper
+dabcef7daef3055fb7f9837c0c68086a222f456e1745b7b928cee1d6c5fcc9fb  tidewire-helper
 4c05a5b0f1b80779911370f6b8e02264b9fe2927f601c683247d493dd80c266f  io.github.akiq1776.tidewire.helper.policy
 ```
 

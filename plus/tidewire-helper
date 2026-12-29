@@ -7,7 +7,8 @@ Commands:
                         Exit code 3: it would weaken it, use "admin".
   admin apply '<json>'  set any firewall state (polkit asks for an administrator password)
   admin off             remove every Tidewire rule (password)
-  admin location on|off block every website from asking Brave for this PC's location, or allow it again (password)
+  admin location [names]
+                        in exactly these browsers (see BROWSERS), no website may ask for this PC's location (password)
   status                print the current Tidewire nftables ruleset
   install <policy>      used by the installer, from a verified copy: install this helper and its policy,
                         and remove the helpers, policies and rules of the older names
@@ -32,7 +33,8 @@ FIRST_USER = 1000       # lower user ids are the system's own accounts
 HELPER = "/usr/local/libexec/tidewire-helper"
 ACTIONS = "/usr/share/polkit-1/actions"
 POLICY = "io.github.akiq1776.tidewire.helper.policy"
-BRAVE_POLICY = "/etc/brave/policies/managed/tidewire-location.json"
+BROWSERS = {"brave": ("brave",), "chrome": ("opt/chrome",), "chromium": ("chromium", "chromium-browser"),
+            "edge": ("opt/edge",), "vivaldi": ("vivaldi",)}      # their folders in /etc
 RUN = "/run/tidewire"   # cleared at every restart, like the firewall rules themselves
 OLD_FILES = ("/usr/local/libexec/sshark-helper", "/usr/local/libexec/sharkwg-helper",
              ACTIONS + "/io.github.sshark.helper.policy", ACTIONS + "/io.github.sharkwg.helper.policy")
@@ -284,19 +286,22 @@ def install(policy):
     print("ok")
 
 
-def location(on):
-    """Brave's managed policy: 2 = no website may use the location. Always the same text, in a file of its own."""
-    if on:
-        os.umask(0o022)
-        os.makedirs(os.path.dirname(BRAVE_POLICY), mode=0o755, exist_ok=True)
-        tmp = BRAVE_POLICY + ".new"
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "w") as f:
-            f.write('{"DefaultGeolocationSetting": 2}\n')
-        os.replace(tmp, BRAVE_POLICY)
-    elif os.path.lexists(BRAVE_POLICY):
-        os.unlink(BRAVE_POLICY)
+def location(names):
+    """The browsers' managed policy: 2 = no website may use the location. Always the same text, in a file of its own."""
+    os.umask(0o022)
+    for name, folders in BROWSERS.items():
+        for folder in folders:
+            target = f"/etc/{folder}/policies/managed/tidewire-location.json"
+            if name in names:
+                os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+                tmp = target + ".new"
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "w") as f:
+                    f.write('{"DefaultGeolocationSetting": 2}\n')
+                os.replace(tmp, target)
+            elif os.path.lexists(target):
+                os.unlink(target)
     print("ok")
 
 
@@ -312,8 +317,8 @@ def main():
     admin = a[:1] == ["admin"]
     if admin:
         a = a[1:]
-        if a in (["location", "on"], ["location", "off"]):
-            location(a[1] == "on"); return
+        if a[:1] == ["location"] and set(a[1:]) <= set(BROWSERS):
+            location(a[1:]); return
     if not ((len(a) == 2 and a[0] == "apply") or (admin and a == ["off"])):
         die(__doc__)
     os.makedirs(RUN, mode=0o700, exist_ok=True)

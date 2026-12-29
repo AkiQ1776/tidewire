@@ -19,7 +19,8 @@ CLI:  tidewire                  open the GUI (--minimized to start in the tray)
       tidewire speed            speed test through the current route
       tidewire bypass <cmd...>  launch a program outside the VPN (WireGuard only)
       tidewire stats            usage statistics
-      tidewire location on|off  browsers report the VPN server's location and time zone
+      tidewire location         what websites can learn from your browser
+      tidewire location on [browser...] | off   make your browsers fit the VPN server
 """
 import hashlib, ipaddress, json, math, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request, zipfile
 from pathlib import Path
@@ -50,7 +51,7 @@ IPAPI = "https://surfshark.com/api/v1/server/user"
 HELPER = "/usr/local/libexec/tidewire-helper"
 OLD_HELPERS = ("/usr/local/libexec/sshark-helper", "/usr/local/libexec/sharkwg-helper")   # they only clear their own rules
 # What "Install root helper" installs. A test keeps these in step with the two files.
-HELPER_SHA256 = "19fb5c10637fbf675b6f94ace6dfccc652294dcdd0e3620ccba58ba75d96ec23"
+HELPER_SHA256 = "dabcef7daef3055fb7f9837c0c68086a222f456e1745b7b928cee1d6c5fcc9fb"
 POLICY_SHA256 = "4c05a5b0f1b80779911370f6b8e02264b9fe2927f601c683247d493dd80c266f"
 OFFICIAL_AUTOSTART = Path.home() / ".config" / "autostart" / "surfshark.desktop"
 WG, HOP, OVPN, IKE = "tdw", "tdwhop", "tdwovpn", "tdwike"
@@ -185,6 +186,7 @@ DEFAULT_SETTINGS = {
     "bypass_sites": [], "bypass_apps": [],
     "autoconnect_startup": False, "launch_at_login": False,
     "match_location": False,       # browsers get the server's time zone and location (see match_location)
+    "match_browsers": None,        # which ones, once chosen
     "untrusted_wifi": False, "trusted_ssids": [],
     "exclude_countries": [], "icmp_bypass": False, "notifications": True, "accent": "#02bd88", "theme": "system", "language": "",
     "shortcuts": [],               # "Name = command or URL", shown after connecting
@@ -965,14 +967,48 @@ def up_ikev2(loc, ip, st):
     return None
 
 
-# ---------------------------------------------------------------- location match
-# Browsers follow the VPN server: its time zone (Brave, Brave Origin, Firefox), its position (Firefox), and no
-# position at all in Brave, whose policy can only block. Read when a browser starts; the system clock never changes.
-BROWSERS = {"brave": "brave-browser.desktop", "brave-origin": "brave-origin.desktop", "firefox": "firefox.desktop"}
-MENU_DIR = Path("/usr/share/applications")
+# ---------------------------------------------------------------- browser location
+# The user's browsers follow the VPN server: its time zone, and its position (Firefox family) or no position at all
+# (Chromium family, whose policy can only block). Read when a browser starts; the system clock never changes.
+def _browser(name, programs=(), menus=(), exe="", policy="", profiles=()):
+    """programs: its commands. menus: its .desktop names. exe: how its real program path ends. policy: whose managed
+    policy it reads. profiles: where its Firefox-style profiles are (in the home folder)."""
+    return {"name": name, "programs": programs, "menus": menus, "exe": exe, "policy": policy, "profiles": profiles}
+
+
+BROWSERS = {
+    "brave": _browser("Brave", ("brave-browser-stable", "brave-browser", "brave"), ("brave-browser", "com.brave.Browser"),
+                      r"/(brave\.com/brave|brave-bin|brave-browser)/brave", "brave"),
+    "brave-origin": _browser("Brave Origin", ("brave-origin-stable", "brave-origin"), ("brave-origin", "com.brave.Origin"),
+                             r"/brave-origin(-bin)?/brave(-origin)?", "brave"),
+    "chrome": _browser("Google Chrome", ("google-chrome-stable", "google-chrome"), ("google-chrome", "com.google.Chrome"),
+                       r"/google/chrome/chrome", "chrome"),
+    "chromium": _browser("Chromium", ("chromium", "chromium-browser"), ("chromium", "chromium-browser", "chromium_chromium"),
+                         r"/(chromium|chromium-browser)/(chromium|chromium-browser|chrome)", "chromium"),
+    "edge": _browser("Microsoft Edge", ("microsoft-edge-stable", "microsoft-edge"), ("microsoft-edge", "com.microsoft.Edge"),
+                     r"/msedge/msedge", "edge"),
+    "vivaldi": _browser("Vivaldi", ("vivaldi-stable", "vivaldi"), ("vivaldi-stable", "vivaldi"), r"/vivaldi/vivaldi-bin", "vivaldi"),
+    "firefox": _browser("Firefox", ("firefox", "firefox-esr"), ("firefox", "firefox-esr", "firefox_firefox", "org.mozilla.firefox"),
+                        r"/firefox(-esr)?(-bin)?", profiles=(".mozilla/firefox", ".config/mozilla/firefox",
+                                                              "snap/firefox/common/.mozilla/firefox")),
+    "librewolf": _browser("LibreWolf", ("librewolf",), ("librewolf",), r"/librewolf(-bin)?",
+                          profiles=(".librewolf", ".config/librewolf/librewolf")),
+}
+FLATPAKS = {"com.brave.Browser": "Brave", "com.google.Chrome": "Google Chrome", "org.chromium.Chromium": "Chromium",
+            "io.github.ungoogled_software.ungoogled_chromium": "Ungoogled Chromium", "com.microsoft.Edge": "Microsoft Edge",
+            "com.vivaldi.Vivaldi": "Vivaldi", "org.mozilla.firefox": "Firefox", "io.gitlab.librewolf-community": "LibreWolf"}
+for _id, _name in FLATPAKS.items():          # a Flatpak goes by its app id
+    BROWSERS[_id] = _browser(_name + " (Flatpak)", menus=(_id,), profiles={
+        "org.mozilla.firefox": (f".var/app/{_id}/.mozilla/firefox", f".var/app/{_id}/config/mozilla/firefox"),
+        "io.gitlab.librewolf-community": (f".var/app/{_id}/.librewolf", f".var/app/{_id}/config/librewolf/librewolf")}.get(_id, ()))
+FIRST_THREE = ("brave", "brave-origin", "firefox")      # what "on" meant before browsers could be chosen
+MENU_DIRS = [Path(d) for d in ("/usr/share/applications", "/usr/local/share/applications", "/var/lib/snapd/desktop/applications")]
+FLATPAK_DIRS = [Path("/var/lib/flatpak"), Path.home() / ".local" / "share" / "flatpak"]
 ZONES = Path("/usr/share/zoneinfo/zone.tab")
 TZFILE = CFG / "browser.env"          # "TZ=...", for a shell and for systemd
-BRAVE_POLICY = Path("/etc/brave/policies/managed/tidewire-location.json")
+ETC = Path("/etc")
+POLICY_DIRS = {"brave": ("brave",), "chrome": ("opt/chrome",), "chromium": ("chromium", "chromium-browser"),
+               "edge": ("opt/edge",), "vivaldi": ("vivaldi",)}           # the root helper has the same list
 OURS = "Tidewire location match"        # marks every file and block we may change or remove
 GEO_BLOCK = re.compile(rf"// {OURS}: begin\n.*?// {OURS}: end\n", re.S)
 GEO_SAVED = re.compile(r'^user_pref\("geo\.provider\.(?:network\.url|use_geoclue)",.*\n', re.M)
@@ -1002,19 +1038,28 @@ def timezone(loc):
 
 
 def running_browsers():
-    """{open browser: the time zone it was started with, "" if none}."""
+    """{open browser: when it was started}. (Not its TZ: Chromium wipes its own environment.)"""
     found = {}
+    try: boot = int(re.search(r"^btime (\d+)", Path("/proc/stat").read_text(), re.M)[1])
+    except (OSError, TypeError): return found
     for p in Path("/proc").glob("[0-9]*/exe"):
         try:
-            parts = Path(os.readlink(p)).parts
-            b = ("firefox" if parts[-1] in ("firefox", "firefox-bin") else
-                 "brave-origin" if "brave-origin-bin" in parts or parts[-1] == "brave-origin" else
-                 "brave" if parts[-1] == "brave" else None)
-            if not b or re.search(rb"\0(--type=|-contentproc)", p.with_name("cmdline").read_bytes()): continue
-            env = p.with_name("environ").read_bytes().split(b"\0")
+            exe = os.readlink(p)
+            if exe.startswith("/app/"):                  # a Flatpak
+                app = re.search(r"^name=(.*)$", p.with_name("root").joinpath(".flatpak-info").read_text(), re.M)
+                b = app[1] if app and app[1] in FLATPAKS else None
+            else: b = next((k for k, x in BROWSERS.items() if x["exe"] and re.search(x["exe"] + "$", exe)), None)
+            if not b or re.search(rb"[\0 ](--type=|-contentproc)|crashpad", p.with_name("cmdline").read_bytes()): continue
+            ticks = int(p.with_name("stat").read_text().rpartition(")")[2].split()[19])
         except OSError: continue                       # gone, or another user's
-        found[b] = next((v[3:].decode(errors="replace") for v in env if v.startswith(b"TZ=")), "")
+        start = boot + ticks / os.sysconf("SC_CLK_TCK"); found[b] = min(start, found.get(b, start))
     return found
+
+
+def outdated(browser):
+    """Open since before its place last changed."""
+    try: return running_browsers()[browser] < TZFILE.stat().st_mtime - 1      # the clock ticks above are a bit coarse
+    except (KeyError, OSError): return False
 
 
 def matched_place():
@@ -1024,20 +1069,56 @@ def matched_place():
     return city, tz
 
 
-def installed_browsers():
+def programs(browser):
     """{command: its real path}, looking past our own start scripts."""
     ours = str(Path.home() / ".local" / "bin")
     path = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d.rstrip("/") != ours)
-    return {b: p for b in BROWSERS if (p := shutil.which(b, path=path))}
+    return {c: p for c in BROWSERS[browser]["programs"] if (p := shutil.which(c, path=path))}
+
+
+def installed_browsers():
+    """The browsers on this PC that we can set, in the order of BROWSERS."""
+    return [b for b in BROWSERS if (any((d / "app" / b).is_dir() for d in FLATPAK_DIRS) if b in FLATPAKS else programs(b))]
+
+
+def chosen_browsers():
+    """The installed browsers that should match the server."""
+    st = settings()
+    if not st["match_location"]: return []
+    return [b for b in installed_browsers() if b in (FIRST_THREE if st["match_browsers"] is None else st["match_browsers"])]
+
+
+def menu_entry(name, flatpak=False):
+    """The menu entry of that name ("" if there is none). flatpak: also look at those of Flatpak apps."""
+    for d in [*MENU_DIRS, *(f / "exports" / "share" / "applications" for f in FLATPAK_DIRS if flatpak)]:
+        try: return (d / f"{name}.desktop").read_text(errors="replace")
+        except OSError: pass
+    return ""
+
+
+def your_browser():
+    """(browser, name) the user is on: the default one, unless only others are open. (None, name) if we can't set it."""
+    try: menu = run(["xdg-settings", "get", "default-web-browser"], 5).stdout.strip().removesuffix(".desktop")
+    except (OSError, RuntimeError): menu = ""
+    has = installed_browsers()
+    default = next((b for b in has if menu in BROWSERS[b]["menus"] and (b in FLATPAKS or menu_entry(menu))), None)
+    up = running_browsers(); now = [b for b in has if b in up]
+    b = default if default in now or not now else now[0]
+    if b: return b, BROWSERS[b]["name"]
+    name = re.search(r"^Name=(.+)$", menu_entry(menu, True), re.M) if menu else None
+    if name: return None, name[1].strip()
+    return (has[0], BROWSERS[has[0]]["name"]) if has else (None, "")
 
 
 def starter_files(browser):
-    """Start script, menu entry, and an addition to the unit systemd starts the browser with (its login entry
-    calls the browser by full path, past the script)."""
-    unit = "app-" + BROWSERS[browser].removesuffix(".desktop").replace("-", "\\x2d") + "@.service.d"
-    return (Path.home() / ".local" / "bin" / browser,
-            Path.home() / ".local" / "share" / "applications" / BROWSERS[browser],
-            Path.home() / ".config" / "systemd" / "user" / unit / "20-tidewire-location.conf")
+    """(start scripts, menu entries, additions to the units systemd starts it with). A login entry calls the browser
+    by full path, past the script, so it needs the last one."""
+    x = BROWSERS[browser]; h = Path.home()
+    if browser in FLATPAKS: return {}, {}, {}
+    return ({c: h / ".local" / "bin" / c for c in x["programs"]},
+            {n: h / ".local" / "share" / "applications" / f"{n}.desktop" for n in x["menus"]},
+            {n: h / ".config" / "systemd" / "user" / ("app-" + n.replace("-", "\\x2d") + "@.service.d") /
+             "20-tidewire-location.conf" for n in x["menus"]})
 
 
 def is_ours(f):
@@ -1045,46 +1126,80 @@ def is_ours(f):
     except OSError: return False
 
 
-def write_starters():
-    """Every way a browser gets started sets TZ. The user's own files of that name are left alone."""
+def write_starters(browser):
+    """Every way this browser gets started sets TZ. The user's own files of that name are left alone.
+    True if systemd has to read its units again."""
     import shlex
-    units = False
-    for b, real in installed_browsers().items():
-        script, menu, unit = starter_files(b)
-        texts = {script: f'''#!/bin/sh
-# {OURS}: opens the browser with the VPN server's time zone. Turn it off in Tidewire's settings.
+    scripts, menus, units = starter_files(browser); real = programs(browser); texts = {}
+    for c, p in real.items():
+        texts[scripts[c]] = f"""#!/bin/sh
+# {OURS}: opens the browser with the VPN server's time zone. Turn it off in Tidewire.
 f={shlex.quote(str(TZFILE))}
 [ -r "$f" ] && . "$f" && export TZ
-exec {shlex.quote(real)} "$@"
-''', unit: f"# {OURS}\n[Service]\nEnvironmentFile=-{str(TZFILE).replace('%', '%%')}\n"}
-        try: entry = (MENU_DIR / BROWSERS[b]).read_text()
-        except OSError: entry = ""
-        if entry:
-            texts[menu] = f"# {OURS}\n" + re.sub(rf"^Exec=(?:/\S*/)?{re.escape(b)}(?=\s|$)", lambda _: f"Exec={script}",
-                                                entry, flags=re.M)
-        for f, text in texts.items():
-            if f.is_symlink() or (f.exists() and not is_ours(f)): continue
-            if f.exists() and f.read_text() == text: continue
-            f.parent.mkdir(parents=True, exist_ok=True)
-            _atomic(f, text)
-            if f == script: f.chmod(0o755)
-            units = units or f == unit
-    if units: run(["systemctl", "--user", "daemon-reload"])
+exec {shlex.quote(p)} "$@"
+"""
+    names = "|".join(re.escape(c) for c in real)
+    for n in menus:
+        entry = menu_entry(n)
+        if not entry: continue
+        texts[menus[n]] = f"# {OURS}\n" + re.sub(rf"^(Exec=(?:env (?:\S+=\S* )*)?)(?:/\S*/)?({names})(?=\s|$)",
+                                                lambda m: m[1] + str(scripts[m[2]]), entry, flags=re.M)
+        texts[units[n]] = f"# {OURS}\n[Service]\nEnvironmentFile=-{str(TZFILE).replace('%', '%%')}\n"
+    reload = False
+    for f, text in texts.items():
+        if f.is_symlink() or (f.exists() and not is_ours(f)): continue
+        if f.exists() and f.read_text() == text: continue
+        f.parent.mkdir(parents=True, exist_ok=True)
+        _atomic(f, text)
+        if text.startswith("#!"): f.chmod(0o755)
+        reload = reload or f in units.values()
+    return reload
 
 
-def firefox_profiles():
-    for root in (Path.home() / ".mozilla" / "firefox", Path.home() / ".config" / "mozilla" / "firefox"):
-        yield from (p.parent for p in root.glob("*/prefs.js"))
+def remove_starters(browser):
+    gone = False
+    for group in starter_files(browser):
+        for f in group.values():
+            if not is_ours(f): continue
+            f.unlink(); gone = True
+            if f.suffix == ".conf" and not any(f.parent.iterdir()): f.parent.rmdir()
+    return gone
 
 
-def write_firefox(lat=None, lon=None):
+def flatpak_zone(app, tz):
+    """TZ in the user's own Flatpak override file, which every start of the app reads. tz "": take ours out again."""
+    import configparser
+    f = Path.home() / ".local" / "share" / "flatpak" / "overrides" / app
+    c = configparser.RawConfigParser(delimiters=("=",), strict=False); c.optionxform = str
+    try: c.read_string(f.read_text() if f.exists() else "")
+    except configparser.Error: return
+    old = c.get("Environment", "TZ", fallback=None); place = matched_place()
+    if tz:
+        if not c.has_section("Environment"): c.add_section("Environment")
+        c.set("Environment", "TZ", tz)
+    elif old and place and old == place[1]:
+        c.remove_option("Environment", "TZ")
+        if not c.options("Environment"): c.remove_section("Environment")
+    if c.get("Environment", "TZ", fallback=None) == old: return
+    if not c.sections(): f.unlink(); return
+    f.parent.mkdir(parents=True, exist_ok=True); tmp = f.with_name(f.name + ".tidewire")
+    with tmp.open("w") as out: c.write(out, space_around_delimiters=False)
+    os.replace(tmp, f)
+
+
+def firefox_profiles(browser):
+    for d in BROWSERS[browser]["profiles"]:
+        yield from (p.parent for p in (Path.home() / d).glob("*/prefs.js"))
+
+
+def write_firefox(browser, lat=None, lon=None):
     """Fixed position in every Firefox profile's user.js, read at the next start. Without one: take it out again."""
     block = ""
     if lat is not None:
         url = "data:application/json," + json.dumps({"location": {"lat": lat, "lng": lon}, "accuracy": 2000})
         block = (f"// {OURS}: begin\nuser_pref(\"geo.provider.network.url\", {json.dumps(url)});\n"
                  f"user_pref(\"geo.provider.use_geoclue\", false);\n// {OURS}: end\n")
-    for prof in firefox_profiles():
+    for prof in firefox_profiles(browser):
         f = prof / "user.js"
         old = f.read_text() if f.exists() else ""
         rest = GEO_BLOCK.sub("", old)
@@ -1098,76 +1213,102 @@ def write_firefox(lat=None, lon=None):
 
 def match_location(loc):
     """Point the browsers at this server. Called before the tunnel comes up, so a browser waiting for it is right."""
-    if not settings()["match_location"]: return
-    tz = timezone(loc)
-    if not tz: return                                   # an own config of unknown place: keep the last one
+    mine = chosen_browsers(); tz = timezone(loc) if mine else None
+    if not tz: return                                   # off, or an own config of unknown place: keep the last one
     city = re.sub(r"[^\w .'-]", " ", loc["city"])         # a shell reads this file, so nothing else gets in
     new = f"# {city}\nTZ={tz}\n"; old = TZFILE.read_text() if TZFILE.exists() else ""
-    _atomic(TZFILE, new); write_starters(); write_firefox(loc["lat"], loc["lon"])
-    if old != new and running_browsers():
-        notify("Restart your browser", "It still has the previous location and time zone. Close it fully and open it again.")
+    if old != new: _atomic(TZFILE, new)                 # its date says which open browsers are out of date
+    reload = False
+    for b in mine:
+        if b in FLATPAKS: flatpak_zone(b, tz)
+        else: reload = write_starters(b) or reload
+        write_firefox(b, loc["lat"], loc["lon"])
+    if reload: run(["systemctl", "--user", "daemon-reload"])
+    if old != new:
+        names = " and ".join(BROWSERS[b]["name"] for b in running_browsers() if b in mine)
+        if names: notify(f"Reopen {names}", "It still has the previous location and time zone. Close it fully and open it again.")
 
 
-def block_brave(on):
-    """Brave's own policy, written by the root helper (asks for a password)."""
-    if BRAVE_POLICY.exists() == on: return
+def policies():
+    """Whose location policy is in place."""
+    return {k for k, dirs in POLICY_DIRS.items() if all((ETC / d / "policies/managed/tidewire-location.json").exists() for d in dirs)}
+
+
+def set_policies(want):
+    """Block the location in exactly these browser families, through the root helper (asks for a password)."""
+    if want == policies(): return
     try: current = hashlib.sha256(Path(HELPER).read_bytes()).hexdigest() == HELPER_SHA256
     except OSError: current = False
     if not current: raise RuntimeError("Click Install / update root helper in Settings first, then try again.")
-    helper("admin", "location", "on" if on else "off")
+    helper("admin", "location", *sorted(want))
 
 
-BROWSER_NAMES = {"brave": "Brave", "brave-origin": "Brave Origin", "firefox": "Firefox"}
+def browser_state(b):
+    """One line on what websites get from this browser."""
+    x = BROWSERS[b]; place = matched_place(); city = place[0] if place else "server's"
+    zone = "" if "librewolf" in b else f"{city} time zone, "
+    if x["profiles"]: what = zone + (f"location shows {city}" if place else "server's location") + ("" if zone else ". LibreWolf hides the time zone itself")
+    elif x["policy"]: what = zone + "location hidden"
+    else: what = f"{city} time zone. A Flatpak's location can't be hidden: choose Block when a website asks"
+    if b not in chosen_browsers(): return what
+    if x["policy"] and x["policy"] not in policies(): return "⚠ can still share your real location. Turn it off and on again"
+    if place and outdated(b): return "⚠ close it fully and open it again to update it"
+    return what
 
 
-def match_info():
-    """What the "Browser location" window says."""
-    has = [b for b in BROWSERS if b in installed_browsers()]
-    if not settings()["match_location"]:
-        return ("Websites can ask your browser where you are and read its time zone. That can give away your real "
-                "location, even with the VPN on.\n\nTurn this on to make them fit your VPN server:\n" + "\n".join(
-                    f"•  {BROWSER_NAMES[b]}: server's time zone, " +
-                    ("server's location" if b == "firefox" else "location hidden") for b in has) +
-                "\n\nYour PC's own clock and language stay the same." +
-                ("\nYou will be asked for your password once, for Brave." if any(b != "firefox" for b in has) else ""))
-    place = matched_place()
-    if not place: return "On. Your browsers will match after you connect to a server."
-    city, tz = place; now = running_browsers(); rows = []
-    for b in has:
-        if b != "firefox" and not BRAVE_POLICY.exists(): what = "⚠ can still share your real location. Turn this off and on again"
-        elif b in now and now[b] != tz: what = "⚠ close it fully and open it again to update it"
-        else: what = f"{city} time zone, " + (f"location shows {city}" if b == "firefox" else "location hidden")
-        rows.append(f"•  {BROWSER_NAMES[b]}: {what}")
-    return (f"Your browsers match your VPN server: {city}.\n\n" + "\n".join(rows) +
-            "\n\nIt follows you when you change servers. An open browser updates after you close and reopen it.")
+def match_info(mine=None):
+    """What the browser location window says first, about the browser the user is on."""
+    b, name = mine or your_browser(); place = matched_place()
+    if not name: return "No web browser was found on this PC."
+    if not b:
+        known = ", ".join(x["name"] for k, x in BROWSERS.items() if k not in FLATPAKS)
+        return f"Your browser is {name}. Tidewire can't change its location yet.\n\nIt works with {known}."
+    if b not in chosen_browsers():
+        return (f"Your browser is {name}. Websites can ask it where you are and read its time zone. That can give away "
+                "your real location, even with the VPN on.\n\nTurn this on to make it fit your VPN server.")
+    if not place: return f"On. {name} will match after you connect to a server."
+    return f"Your browser, {name}, is set to match your VPN server: {place[0]}."
 
 
-def set_match_location(on):
-    """Turn location match on or off. Returns what to tell the user."""
-    has = installed_browsers()
-    if not on and "firefox" in running_browsers():
-        raise RuntimeError("Close Firefox first, then turn browser location off.")
-    st = settings()
-    if on:
-        st["match_location"] = True; save_settings(st)
-        s = session(); locs = fetch_locations(cached=True)
-        loc = next((l for l in locs if l["id"] == (s["id"] if s else load_state()["last"])), None)
-        if loc: match_location(loc)
-        if "brave" in has or "brave-origin" in has:
-            try: block_brave(True)
-            except RuntimeError as e:
-                raise RuntimeError(f"Time zone and Firefox are set, but Brave can still share your location.\n{e}")
-        return "Browser location is on. Close your browsers fully and open them again."
-    block_brave(False)
-    write_firefox()
-    for b in BROWSERS:
-        for f in starter_files(b):
-            if is_ours(f): f.unlink()
-            if f.suffix == ".conf" and f.parent.is_dir() and not any(f.parent.iterdir()): f.parent.rmdir()
-    run(["systemctl", "--user", "daemon-reload"])
-    TZFILE.unlink(missing_ok=True)
-    st["match_location"] = False; save_settings(st)
-    return "Browser location is off. Close your browsers fully and open them again."
+def match_button(mine):
+    """The button on the home screen."""
+    b, name = mine; place = matched_place()
+    if not name: return "Browser location"
+    if not b: return f"{name} location: not supported yet"
+    if b not in chosen_browsers(): return f"{name} location: not hidden"
+    if not place: return f"{name} location: on"
+    return f"{name}: " + (f"reopen it to match {place[0]}" if browser_state(b).startswith("⚠ close") else f"matches {place[0]}")
+
+
+def set_match_location(names):
+    """Make exactly these browsers match the server (none: turn it off). Returns what to tell the user."""
+    has = installed_browsers(); names = [b for b in has if b in names]
+    drop = [b for b in BROWSERS if b not in names]      # also one that was uninstalled since
+    for b in running_browsers():
+        if b in drop and any(is_ours(p / "user.js") for p in firefox_profiles(b)):
+            raise RuntimeError(f"Close {BROWSERS[b]['name']} first, then turn it off.")
+    want = {BROWSERS[b]["policy"] for b in names} - {""}
+    if policies() - want: set_policies(want)            # refusing the password leaves everything as it was
+    if set(names) - set(chosen_browsers()): TZFILE.unlink(missing_ok=True)      # new ones need reopening: a new date
+    st = settings(); st["match_location"] = bool(names); st["match_browsers"] = names; save_settings(st)
+    reload = False
+    for b in drop:
+        if b in FLATPAKS: flatpak_zone(b, "")
+        else: reload = remove_starters(b) or reload
+        write_firefox(b)
+    if reload: run(["systemctl", "--user", "daemon-reload"])
+    if not names:
+        TZFILE.unlink(missing_ok=True)
+        return "Browser location is off. Close your browser fully and open it again."
+    s = session(); locs = fetch_locations(cached=True)
+    loc = next((l for l in locs if l["id"] == (s["id"] if s else load_state()["last"])), None)
+    if loc: match_location(loc)
+    try: set_policies(want)
+    except RuntimeError as e:
+        raise RuntimeError(f"The time zone is set, but websites can still ask for your location.\n{e}")
+    text = " and ".join(filter(None, [", ".join(BROWSERS[b]["name"] for b in names[:-1]), BROWSERS[names[-1]]["name"]]))
+    return f"Browser location is on for {text}. Close them fully and open them again." if len(names) > 1 else \
+        f"Browser location is on for {text}. Close it fully and open it again."
 
 
 def connect(loc, avoid_ip=None, proto=None, noborders=None):
@@ -1715,8 +1856,11 @@ def _cli(argv):
         import shlex
         launch_bypassed(shlex.join(argv[1:]))
         print("Launched " + ("through" if settings()["bypass_mode"] == "only" else "outside") + " the VPN")
-    elif cmd == "location" and argv[1:] in (["on"], ["off"]):
-        print(set_match_location(argv[1] == "on"))
+    elif cmd == "location" and (len(argv) == 1 or argv[1] == "on" or argv[1:] == ["off"]):
+        bad = [b for b in argv[2:] if b not in installed_browsers()]
+        if bad: sys.exit(f"Not found here: {', '.join(bad)}. You have: {', '.join(installed_browsers()) or 'none that work with this'}")
+        if len(argv) > 1: print(set_match_location(argv[2:] or chosen_browsers() or installed_browsers() if argv[1] == "on" else []))
+        else: print("\n".join([match_info(), "", *(f"{BROWSERS[b]['name']} [{b}]: {browser_state(b)}" for b in chosen_browsers())]))
     elif cmd == "stats":
         s = stats_summary()
         for k in ("today", "week", "all"):
@@ -1773,7 +1917,7 @@ def gui(minimized=False):
     from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
         QStackedWidget, QLineEdit, QTreeWidget, QTreeWidgetItem, QSystemTrayIcon, QMenu, QMessageBox,
         QHeaderView, QScrollArea, QFrame, QCheckBox, QComboBox, QSpinBox, QPlainTextEdit, QFormLayout, QGroupBox,
-        QFileDialog, QInputDialog, QGraphicsView, QGraphicsScene, QGraphicsEllipseItem, QGraphicsItem, QToolTip,
+        QDialog, QFileDialog, QInputDialog, QGraphicsView, QGraphicsScene, QGraphicsEllipseItem, QGraphicsItem, QToolTip,
         QGraphicsDropShadowEffect, QAbstractButton)
     from PySide6.QtGui import QPainterPath, QPolygonF, QPen, QBrush, QImage, qGray
     from PySide6.QtCore import QPointF, QRectF
@@ -2167,8 +2311,8 @@ def gui(minimized=False):
             self.exitwarn.setToolTip("Tidewire is on the server you picked, but the address Surfshark gives you there is\n"
                                      "registered in another country. Reconnecting may give you a different address.")
             for x in (self.status, self.sub, self.exitwarn, self.live, self.features): v.addWidget(x)
-            self.matchbtn = QPushButton(objectName="chip"); self.matchbtn.setVisible(bool(installed_browsers()))
-            self.matchbtn.setToolTip("Makes your browsers' location and time zone fit the VPN server.")
+            self.matchbtn = QPushButton("🌐  Browser location", objectName="chip"); self.mine = None; self.mine_at = 0
+            self.matchbtn.setToolTip("Makes your browser's location and time zone fit the VPN server.")
             self.matchbtn.clicked.connect(self.open_match); v.addWidget(self.matchbtn, 0, Qt.AlignHCenter)
             self.unblockbtn = QPushButton("Unblock internet", objectName="chip"); self.unblockbtn.hide()
             self.unblockbtn.setToolTip("The kill switch is holding your internet because the VPN dropped.\n"
@@ -2253,8 +2397,8 @@ def gui(minimized=False):
                 if st[k]: feats.append(n)
             if st["bypass_sites"] or st["bypass_apps"]: feats.append("Bypasser")
             self.features.setText(" · ".join(feats))
-            place = matched_place() if st["match_location"] else None
-            self.matchbtn.setText("🌐  Browser location: " + (place[0] if place else "on" if st["match_location"] else "not hidden"))
+            if time.time() - self.mine_at > 20:
+                self.mine_at = time.time(); self.bg("browser", lambda: (m := your_browser(), match_button(m)))
             paused = self.paused_until > time.time()
             color = ACCENT if self.flowing else ("#d9a400" if self.busy or paused or self.connected else PAL["off"])
             if getattr(self, "_power_color", None) != color:
@@ -2277,11 +2421,28 @@ def gui(minimized=False):
                 self.shortrow.addStretch()
 
         def open_match(self):
-            on = settings()["match_location"]
-            q = QMessageBox(self); q.setWindowTitle("Browser location"); q.setText(match_info())
-            act = q.addButton("Turn off" if on else "Turn on", QMessageBox.AcceptRole)
-            q.setDefaultButton(q.addButton("Close", QMessageBox.RejectRole)); q.exec()
-            if q.clickedButton() is act: self.bg("msg", lambda: set_match_location(not on))
+            mine = your_browser(); has = installed_browsers(); chosen = chosen_browsers()
+            d = QDialog(self); d.setWindowTitle("Browser location"); v = QVBoxLayout(d)
+            top = QLabel(match_info(mine)); top.setWordWrap(True); v.addWidget(top); v.addSpacing(6)
+            boxes = {}
+            for b in sorted(has, key=lambda b: b != mine[0]):
+                c = QCheckBox(BROWSERS[b]["name"] + (" (your browser)" if b == mine[0] else "")); boxes[b] = c
+                c.setChecked(b in chosen if chosen else True); v.addWidget(c)
+                line = sub(browser_state(b)); line.setIndent(24); v.addWidget(line)
+            v.addSpacing(6)
+            if has:
+                v.addWidget(sub("It follows you when you change servers. An open browser updates after you close and reopen it. "
+                                "Your PC's own clock and language stay the same." +
+                                (" You may be asked for your password." if any(BROWSERS[b]["policy"] for b in has) else "")))
+            row = QHBoxLayout(); row.addStretch(); v.addLayout(row)
+            def button(text, names):
+                p = QPushButton(text, objectName="chip"); row.addWidget(p)
+                p.clicked.connect(lambda: (d.accept(), self.bg("msg", lambda n=names(): set_match_location(n))))
+            if has: button("Save" if chosen else "Turn on", lambda: [b for b, c in boxes.items() if c.isChecked()])
+            if chosen: button("Turn off", lambda: [])
+            close = QPushButton("Close", objectName="chip"); close.clicked.connect(d.reject); row.addWidget(close); close.setDefault(True)
+            width = max(340, min(460, self.width() - 20))       # wrapped text only gets its full height at a known width
+            d.setFixedSize(width, v.totalHeightForWidth(width)); d.exec()
 
         # ---- picker
         def build_picker(self):
@@ -2473,7 +2634,7 @@ def gui(minimized=False):
             self.w["custom_dns"] = QLineEdit(placeholderText="e.g. 1.1.1.1, 9.9.9.9 (empty = Surfshark DNS)")
             f.addRow("Custom DNS", self.w["custom_dns"])
 
-            f = box("Browser location", "Makes your browsers' location and time zone fit the VPN server.")
+            f = box("Browser location", "Makes your browser's location and time zone fit the VPN server.")
             lb = QPushButton("Browser location…", objectName="chip"); lb.clicked.connect(self.open_match); f.addRow(lb)
 
             f = box("Bypasser", "WireGuard only.")
@@ -3029,7 +3190,11 @@ def gui(minimized=False):
             if tag == "refresh" and isinstance(res, list) and res:
                 self.locs = res; self.refresh_home(); self.redraw_maps(); return
             if tag == "msg":
-                QMessageBox.information(self, "Tidewire", str(res)); self.load_settings_page(); self.refresh_home(); return
+                QMessageBox.information(self, "Tidewire", str(res)); self.load_settings_page()
+                self.mine_at = 0; self.refresh_home(); return
+            if tag == "browser":
+                if isinstance(res, tuple): self.mine = res[0]; self.matchbtn.setText("🌐  " + res[1])
+                return
             if tag == "fwcheck":
                 if isinstance(res, Exception):
                     QMessageBox.warning(self, "Tidewire", f"{res}\n\nIf you have no internet, run: tidewire unblock")

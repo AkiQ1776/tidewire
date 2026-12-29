@@ -342,24 +342,40 @@ class Dns(Base):
 
 
 class Location(Base):
-    """Location match. The real browsers are covered by tests/browser_check.py."""
+    """Browser location. The real browsers are covered by tests/browser_check.py."""
     def setUp(self):
         super().setUp()
-        self.h = TMP / "home"; self.menu = TMP / "menu"; self.menu.mkdir(exist_ok=True)
-        for d in (".local", ".config/mozilla", ".config/systemd"): shutil.rmtree(self.h / d, True)
-        (self.menu / "firefox.desktop").write_text("[Desktop Entry]\nExec=/usr/lib/firefox/firefox %u\nTryExec=firefox\n")
-        (self.menu / "brave-origin.desktop").write_text("[Desktop Entry]\nExec=brave-origin %U\nExec=brave-origin --incognito\n")
-        for b in m.BROWSERS: (BIN / b).write_text(f'#!/bin/sh\necho "{b} $TZ $*"\n'); (BIN / b).chmod(0o755)
+        self.h = TMP / "home"; self.menu, self.etc, self.fp = TMP / "menu", TMP / "etc", TMP / "flatpak"
+        for d in (self.menu, self.etc, self.fp, *(self.h / x for x in (".local", ".config/mozilla", ".config/systemd", "snap"))): shutil.rmtree(d, True)
+        self.menu.mkdir()
+        for x in m.BROWSERS.values():
+            for c in x["programs"]: (BIN / c).unlink(missing_ok=True)
+        self.has("firefox", "firefox", "/usr/lib/firefox/firefox %u"); self.has("brave", "brave-browser", "brave %U")
+        self.has("brave-origin", "brave-origin", "brave-origin %U\nExec=brave-origin --incognito", "Brave Origin")
         self.prof = self.h / ".config/mozilla/firefox/abc.default"; self.prof.mkdir(parents=True)
         (self.prof / "prefs.js").write_text('user_pref("a.b", 1);\n')
         (self.prof / "user.js").write_text('user_pref("mine", true);\n')
-        self.open = {}
-        for name, new in (("MENU_DIR", self.menu), ("BRAVE_POLICY", TMP / "brave-policy.json"),
+        self.open = {}; self.default("brave-origin")
+        for name, new in (("MENU_DIRS", [self.menu]), ("ETC", self.etc), ("FLATPAK_DIRS", [self.fp]),
                           ("HELPER_SHA256", hashlib.sha256(b"").hexdigest()), ("running_browsers", lambda: self.open)):
             p = mock.patch.object(m, name, new); p.start(); self.addCleanup(p.stop)
-        (TMP / "brave-policy.json").unlink(missing_ok=True)
+        self.addCleanup(lambda: (BIN / "xdg-settings").unlink(missing_ok=True))
         self.ny = {"id": "x", "cc": "US", "city": "New York", "lat": 40.71, "lon": -74.0}
         self.tokyo = {"id": "y", "cc": "JP", "city": "Tokyo", "lat": 35.69, "lon": 139.69}
+
+    def has(self, cmd, menu, exe, name="x"):
+        (BIN / cmd).write_text(f'#!/bin/sh\necho "{cmd} $TZ $*"\n'); (BIN / cmd).chmod(0o755)
+        (self.menu / f"{menu}.desktop").write_text(f"[Desktop Entry]\nName={name}\nExec={exe}\nTryExec={cmd}\n")
+
+    def default(self, menu):
+        (BIN / "xdg-settings").write_text(f"#!/bin/sh\necho {menu}.desktop\n"); (BIN / "xdg-settings").chmod(0o755)
+
+    def policy(self, *names):
+        shutil.rmtree(self.etc, True)
+        for n in names:
+            for d in m.POLICY_DIRS[n]: f = self.etc / d / "policies/managed/tidewire-location.json"; f.parent.mkdir(parents=True); f.write_text("{}")
+
+    def last(self): m._atomic(m.STATE, json.dumps({"last": self.a["id"]}))
 
     def start(self, b, *a):
         env = {"PATH": "/usr/bin:/bin", "HOME": str(self.h)}
@@ -393,11 +409,51 @@ class Location(Base):
         unit = self.h / ".config/systemd/user/app-brave\\x2dorigin@.service.d/20-tidewire-location.conf"
         self.assertIn(f"EnvironmentFile=-{m.TZFILE}", unit.read_text())
 
+    def test_names_on_other_systems(self):
+        """Commands and menu entries as in the Debian/Fedora packages, and Ubuntu's Firefox snap."""
+        (BIN / "brave").unlink()
+        self.has("brave-browser-stable", "brave-browser", "/usr/bin/brave-browser-stable %U")
+        self.has("google-chrome-stable", "google-chrome", "/usr/bin/google-chrome-stable %U")
+        (self.menu / "com.google.Chrome.desktop").write_text("[Desktop Entry]\nExec=/usr/bin/google-chrome-stable %U\n")
+        self.has("firefox", "firefox_firefox", "env BAMF_DESKTOP_FILE_HINT=/x.desktop /snap/bin/firefox %u")
+        snap = self.h / "snap/firefox/common/.mozilla/firefox/a.default"; snap.mkdir(parents=True); (snap / "prefs.js").write_text("")
+        self.setting(match_location=True, match_browsers=["brave", "chrome", "firefox"]); m.match_location(self.tokyo)
+        apps, b = self.h / ".local/share/applications", f"{self.h}/.local/bin"
+        self.assertIn(f"Exec={b}/brave-browser-stable %U", (apps / "brave-browser.desktop").read_text())
+        for n in ("google-chrome", "com.google.Chrome"): self.assertIn(f"Exec={b}/google-chrome-stable %U", (apps / f"{n}.desktop").read_text())
+        self.assertIn(f"Exec=env BAMF_DESKTOP_FILE_HINT=/x.desktop {b}/firefox %u", (apps / "firefox_firefox.desktop").read_text())
+        self.assertEqual(self.start("google-chrome-stable"), "google-chrome-stable Asia/Tokyo"); self.assertIn("35.69", (snap / "user.js").read_text())
+        for menu, key in (("google-chrome", "chrome"), ("com.google.Chrome", "chrome"), ("firefox_firefox", "firefox"), ("brave-browser", "brave")):
+            self.default(menu); self.assertEqual(m.your_browser()[0], key)
+
+    def test_flatpak(self):
+        app = "org.mozilla.firefox"; (self.fp / "app" / app).mkdir(parents=True); self.default(app)
+        prof = self.h / f".var/app/{app}/.mozilla/firefox/x"; prof.mkdir(parents=True, exist_ok=True); (prof / "prefs.js").write_text("")
+        f = self.h / ".local/share/flatpak/overrides" / app; f.parent.mkdir(parents=True); f.write_text("[Context]\nsockets=!x11;\n")
+        self.assertEqual(m.your_browser(), (app, "Firefox (Flatpak)")); m.set_match_location([app]); m.match_location(self.ny)
+        self.assertIn("geo.provider", (prof / "user.js").read_text())
+        for loc in (self.ny, self.tokyo): m.match_location(loc)
+        self.assertEqual(f.read_text().split(), ["[Context]", "sockets=!x11;", "[Environment]", "TZ=Asia/Tokyo"])
+        m.set_match_location([]); self.assertEqual(f.read_text().split(), ["[Context]", "sockets=!x11;"]); self.assertFalse((prof / "user.js").exists())
+        f.unlink(); m.set_match_location([app]); m.match_location(self.ny); m.set_match_location([]); self.assertFalse(f.exists())
+
+    def test_speaks_about_the_users_browser(self):
+        self.assertEqual(m.your_browser(), ("brave-origin", "Brave Origin"))
+        self.assertEqual(m.match_button(m.your_browser()), "Brave Origin location: not hidden")
+        self.assertIn("Your browser is Brave Origin.", m.match_info())
+        self.open = {"firefox": 0}; self.assertEqual(m.your_browser()[0], "firefox")         # the only one open wins
+        self.open = {"firefox": 0, "brave-origin": 0}; self.assertEqual(m.your_browser()[0], "brave-origin")
+        self.open = {}; (self.menu / "org.kde.falkon.desktop").write_text("[Desktop Entry]\nName=Falkon\nExec=falkon\n"); self.default("org.kde.falkon")
+        self.assertEqual(m.your_browser(), (None, "Falkon")); self.assertIn("Falkon. Tidewire can't", m.match_info())
+        self.assertEqual(m.match_button(m.your_browser()), "Falkon location: not supported yet")
+        self.default("gone"); self.assertEqual(m.your_browser()[0], "brave"); (BIN / "xdg-settings").unlink(); self.assertEqual(m.your_browser()[0], "brave")
+
     def test_open_browser_gets_a_note_only_when_the_place_changes(self):
-        self.setting(match_location=True); self.open = {"brave-origin": ""}
+        self.setting(match_location=True); self.open = {"brave-origin": 0}
         with mock.patch.object(m, "notify") as n:
-            m.match_location(self.ny); m.match_location(self.ny); self.assertEqual(n.call_count, 1)
+            m.match_location(self.ny); m.match_location(self.ny); self.assertEqual(n.call_count, 1); self.assertIn("Brave Origin", n.call_args[0][0])
             m.match_location(self.tokyo); self.assertEqual(n.call_count, 2)
+            self.open = {"chromium": 0}; m.match_location(self.ny); self.assertEqual(n.call_count, 2)      # not one of ours
 
     def test_connecting_sets_it_before_the_tunnel_and_never_fails_because_of_it(self):
         self.setting(match_location=True); order = []
@@ -410,40 +466,54 @@ class Location(Base):
             self.assertEqual(m.connect_fallback(self.b), "WireGuard")
 
     def test_the_window_says_what_to_do(self):
-        text = m.match_info(); self.assertIn("Turn this on", text); self.assertIn("password", text)
-        self.setting(match_location=True); self.assertIn("after you connect", m.match_info())
+        me = m.your_browser(); self.setting(match_location=True); self.assertIn("after you connect", m.match_info())
         m.match_location(self.ny); self.assertEqual(m.matched_place(), ("New York", "America/New_York"))
-        self.assertIn("Brave: ⚠ can still share", m.match_info())
-        m.BRAVE_POLICY.write_text("{}"); self.assertNotIn("⚠", m.match_info())
-        self.open = {"brave-origin": "", "firefox": "America/New_York"}; text = m.match_info()
-        self.assertIn("Brave Origin: ⚠ close it fully", text); self.assertIn("Firefox: New York time zone, location shows New York", text)
+        self.assertIn("⚠ can still share", m.browser_state("brave-origin"))
+        self.policy("brave"); self.assertEqual(m.browser_state("brave-origin"), "New York time zone, location hidden")
+        self.assertEqual(m.match_button(me), "Brave Origin: matches New York"); self.assertIn("Brave Origin, is set to match your VPN server: New York", m.match_info())
+        self.open = {"brave-origin": 0, "firefox": time.time() + 9}
+        self.assertIn("⚠ close it fully", m.browser_state("brave-origin")); self.assertEqual(m.match_button(me), "Brave Origin: reopen it to match New York")
+        self.assertEqual(m.browser_state("firefox"), "New York time zone, location shows New York")
         m.match_location({**self.tokyo, "city": "x\nexit 1;`y`$(z)"}); self.assertEqual(self.start("firefox"), "firefox Asia/Tokyo")
         self.assertEqual(len(m.TZFILE.read_text().splitlines()), 2)
+
+    def test_reopening_clears_the_warning(self):
+        self.policy("brave"); self.setting(match_location=True); m.match_location(self.ny); self.open = {"brave-origin": time.time() + 5}
+        m.match_location(self.ny); self.assertFalse(m.outdated("brave-origin"))                # reconnecting to the same place
+        os.utime(m.TZFILE, (time.time() + 60,) * 2); self.assertTrue(m.outdated("brave-origin"))
 
     def test_own_files_stay(self):
         f = self.h / ".local/bin/firefox"; f.parent.mkdir(parents=True); f.write_text("#!/bin/sh\nmine\n")
         self.setting(match_location=True); m.match_location(self.ny); self.assertIn("mine", f.read_text())
-        m.set_match_location(False); self.assertIn("mine", f.read_text())
+        m.set_match_location([]); self.assertIn("mine", f.read_text())
 
     def test_switch_on_and_off(self):
-        m._atomic(m.STATE, json.dumps({"last": self.a["id"]}))
+        self.last(); self.has("chromium", "chromium", "chromium %U")
         with mock.patch.object(m, "timezone", lambda l: "Asia/Tokyo"): out, code = self.cli("location", "on")
-        self.assertIsNone(code); self.assertIn("is on", out); self.assertTrue(m.settings()["match_location"])
-        self.assertIn(["pkexec", m.HELPER, "admin", "location", "on"], self.calls())
+        self.assertIsNone(code); self.assertIn("is on for Brave, Brave Origin, Chromium and Firefox", out); self.assertTrue(m.settings()["match_location"])
+        self.assertIn(["pkexec", m.HELPER, "admin", "location", "brave", "chromium"], self.calls()); self.policy("brave", "chromium")
+        # leaving one out cleans up only that one
+        m.set_match_location(["brave", "brave-origin", "firefox"]); asked = [c for c in self.calls() if c[0] == "pkexec"]
+        self.assertEqual(asked[-1], ["pkexec", m.HELPER, "admin", "location", "brave"])
+        self.assertFalse((self.h / ".local/bin/chromium").exists()); self.assertTrue((self.h / ".local/bin/firefox").exists()); self.policy("brave")
         # Firefox copies user.js into prefs.js: turning it off takes it out of both
         prefs = self.prof / "prefs.js"; prefs.write_text(prefs.read_text() + "".join(
             l + "\n" for l in (self.prof / "user.js").read_text().splitlines() if "geo." in l))
-        self.open = {"firefox": ""}; _, code = self.cli("location", "off"); self.assertIn("Close Firefox", code)
+        self.open = {"firefox": 0}; _, code = self.cli("location", "off"); self.assertIn("Close Firefox", code)
         self.assertTrue(m.settings()["match_location"]); self.open = {}
-        m.BRAVE_POLICY.write_text("{}"); _, code = self.cli("location", "off"); self.assertIsNone(code)
-        self.assertIn(["pkexec", m.HELPER, "admin", "location", "off"], self.calls())
+        (STATE / "no-password").touch(); _, code = self.cli("location", "off"); self.assertIn("refused", code)
+        self.assertTrue(m.settings()["match_location"]); (STATE / "no-password").unlink()
+        _, code = self.cli("location", "off"); self.assertIsNone(code)
+        self.assertEqual([c for c in self.calls() if c[0] == "pkexec"][-1], ["pkexec", m.HELPER, "admin", "location"])
         self.assertEqual(prefs.read_text(), 'user_pref("a.b", 1);\n')
         self.assertEqual((self.prof / "user.js").read_text(), 'user_pref("mine", true);\n')
         self.assertFalse(m.settings()["match_location"]); self.assertFalse(m.TZFILE.exists())
-        self.assertEqual([x for b in m.BROWSERS for x in m.starter_files(b) if x.exists() or x.parent.name.endswith(".d") and x.parent.exists()], [])
+        self.assertEqual([x for b in m.BROWSERS for g in m.starter_files(b) for x in g.values()
+                          if x.exists() or x.parent.name.endswith(".d") and x.parent.exists()], [])
+        _, code = self.cli("location", "on", "chrome"); self.assertIn("Not found here", code)
 
     def test_an_old_helper_is_named_as_the_problem(self):
-        m._atomic(m.STATE, json.dumps({"last": self.a["id"]}))
+        self.last()
         with mock.patch.object(m, "HELPER_SHA256", "0" * 64): _, code = self.cli("location", "on")
         self.assertIn("root helper", code); self.assertNotIn("location", json.dumps([c for c in self.calls() if c[0] == "pkexec"]))
 
@@ -505,13 +575,17 @@ class Window(Base):
             self.assertIn("by itself", m.session()["drop"]); self.assertTrue(w.unblockbtn.isVisibleTo(w))
             w.unblock(); spin(lambda: not w.busy); self.assertFalse(self.rules()); self.assertFalse(w.unblockbtn.isVisibleTo(w))
             w.fill_stats(); self.assertIn("by itself", w.stats_lbl.text())
-            # browser location: visible on the home screen, and one click switches it on
-            with mock.patch.object(m, "installed_browsers", lambda: {"firefox": "/x/firefox"}):
-                w.matchbtn.setVisible(True); w._home_sig = None; w.refresh_home(); self.assertIn("not hidden", w.matchbtn.text())
-                with mock.patch.object(QMessageBox, "exec", lambda q: None), mock.patch.object(QMessageBox, "information") as told, \
-                     mock.patch.object(QMessageBox, "clickedButton", lambda q: next(b for b in q.buttons() if b.text() == "Turn on")):
-                    w.matchbtn.click(); spin(lambda: told.called)      # wait for the message, or it opens for real later
-                self.assertTrue(m.settings()["match_location"]); self.assertNotIn("not hidden", w.matchbtn.text())
+            # browser location: the home screen names the user's browser, and one click switches it on
+            from PySide6.QtWidgets import QCheckBox, QDialog
+            def press(d):
+                got["boxes"] = [c.text() for c in d.findChildren(QCheckBox)]
+                next(b for b in d.findChildren(QPushButton) if b.text() == "Turn on").click()
+            with mock.patch.object(m, "installed_browsers", lambda: ["firefox", "vivaldi"]), mock.patch.object(m, "your_browser", lambda: ("vivaldi", "Vivaldi")), \
+                 mock.patch.object(m, "set_policies"), mock.patch.object(QDialog, "exec", press), mock.patch.object(QMessageBox, "information") as told:
+                w.mine_at = 0; w.refresh_home(); spin(lambda: w.matchbtn.text() == "🌐  Vivaldi location: not hidden")
+                w.matchbtn.click(); spin(lambda: told.called)      # wait for the message, or it opens for real later
+                self.assertEqual(got["boxes"], ["Vivaldi (your browser)", "Firefox"])
+                self.assertEqual(m.settings()["match_browsers"], ["firefox", "vivaldi"]); spin(lambda: "not hidden" not in w.matchbtn.text())
                 self.setting(match_location=False)
             # official app connected: No means nothing happens
             self.official(); n = len(self.calls())
@@ -826,13 +900,19 @@ class Helper(unittest.TestCase):
                            text=True, timeout=90)
         self.assertIn("PASSED", r.stdout, r.stdout + r.stderr)
 
-    def test_brave_policy(self):
+    def test_browser_policies(self):
         self.box(r"""
-        mount -t tmpfs t /etc; F=/etc/brave/policies/managed/tidewire-location.json; H="$1 -I $2"
-        ! $H location on 2>/dev/null; ! $H admin location 2>/dev/null; ! $H admin location x 2>/dev/null; [ ! -e $F ]
-        $H admin location on; [ "$(cat $F)" = '{"DefaultGeolocationSetting": 2}' ]; [ "$(stat -c %a $F)" = 644 ]
-        echo x > ${F%/*}/other.json; $H admin location off; [ "$(ls ${F%/*})" = other.json ]; $H admin location off; echo PASSED
+        mount -t tmpfs t /etc; P=policies/managed/tidewire-location.json; H="$1 -I $2"
+        ! $H location brave 2>/dev/null; ! $H admin location ../x 2>/dev/null; ! $H admin location brave x 2>/dev/null; [ -z "$(ls /etc)" ]
+        $H admin location brave edge; for d in brave opt/edge; do
+            [ "$(cat /etc/$d/$P)" = '{"DefaultGeolocationSetting": 2}' ]; [ "$(stat -c %a /etc/$d/$P)" = 644 ]; done
+        echo x > /etc/brave/policies/managed/other.json
+        $H admin location chromium; [ -e /etc/chromium/$P ]; [ -e /etc/chromium-browser/$P ]; [ ! -e /etc/opt/edge/$P ]
+        [ "$(ls /etc/brave/policies/managed)" = other.json ]; $H admin location; [ ! -e /etc/chromium/$P ]; $H admin location; echo PASSED
         """, probe="mount -t tmpfs t /etc")
+
+    def test_the_helper_and_the_app_list_the_same_browsers(self):
+        self.assertIn(str(m.POLICY_DIRS).replace("'", '"').replace(" ", ""), HELPER_FILE.read_text().replace(" ", "").replace("\n", ""))
 
     def install_box(self, script):
         """The exact script "Install root helper" runs, with empty folders over the system ones."""
