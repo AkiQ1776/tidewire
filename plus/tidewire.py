@@ -367,6 +367,12 @@ def dedicated_loc(f, locs):
     return d
 
 
+def initials(loc):
+    """Two letters for the tray: "New York" -> NY, "Atlanta" -> AT."""
+    words = re.findall(r"[^\W_]+", loc["city"] or loc["country"] or "")
+    return ("".join(w[0] for w in words[:2]) if len(words) > 1 else "".join(words)[:2]).upper()
+
+
 def label(loc):
     if loc["kind"] == "dedicated":
         return "Dedicated IP – " + ", ".join(x for x in (loc["city"], loc["country"]) if x)
@@ -1558,8 +1564,8 @@ def gui(minimized=False):
         QHeaderView, QScrollArea, QFrame, QCheckBox, QComboBox, QSpinBox, QPlainTextEdit, QFormLayout, QGroupBox,
         QFileDialog, QInputDialog, QGraphicsView, QGraphicsScene, QGraphicsEllipseItem, QGraphicsItem, QToolTip,
         QGraphicsDropShadowEffect, QAbstractButton)
-    from PySide6.QtGui import QPainterPath, QPolygonF, QPen, QBrush
-    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QPainterPath, QPolygonF, QPen, QBrush, QImage, qGray
+    from PySide6.QtCore import QPointF, QRectF
 
     class Bus(QObject):
         done = Signal(str, object)
@@ -1613,6 +1619,36 @@ def gui(minimized=False):
         p.setPen(QColor("white")); f = QFont(); f.setPixelSize(30); f.setBold(True); p.setFont(f)
         p.drawText(pm.rect(), Qt.AlignCenter, "T"); p.end()
         return QIcon(pm)
+
+    def tray_icon(text="", stalled=False, on=True):
+        """The server's initials on the app icon's tile (glowing, or dim if no traffic gets through); without text the app icon, grey when off."""
+        icon = QIcon()
+        for z in (22, 32, 44, 64):
+            pm = QPixmap(z, z); pm.fill(Qt.transparent)
+            p = QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
+            if text:
+                p.scale(z / 64, z / 64); p.setPen(Qt.NoPen)
+                tile = QRectF(7, 7, 50, 50)
+                if not stalled:                                  # the glow: stacked faint outlines in the accent colour
+                    g = QColor(ACCENT); g.setAlpha(48); p.setBrush(g)
+                    for d in range(1, 8): p.drawRoundedRect(tile.adjusted(-d, -d, d, d), 13 + d, 13 + d)
+                p.setBrush(QColor("#2a3b3d" if stalled else "#14474c")); p.drawRoundedRect(tile, 13, 13)
+                f = QFont(); f.setPixelSize(40); f.setBold(True)
+                path = QPainterPath(); path.addText(0, 0, f, text); r = path.boundingRect()
+                k = min(42 / r.width(), 32 / r.height())         # as large as fits: a tray icon is about 22 px
+                p.translate(32, 32); p.scale(k, k); p.translate(-r.center())
+                p.setBrush(QColor("#8fa09c" if stalled else "#f6ead3")); p.drawPath(path)
+            else:
+                app_icon().paint(p, 0, 0, z, z)
+            p.end()
+            if not on:
+                img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+                for y in range(z):
+                    for x in range(z):
+                        c = img.pixelColor(x, y); g = qGray(c.rgb()); img.setPixelColor(x, y, QColor(g, g, g, c.alpha()))
+                pm = QPixmap.fromImage(img)
+            icon.addPixmap(pm)
+        return icon
 
     def make_css():
         P = PAL; c = QColor(ACCENT); SEL = f"rgba({c.red()},{c.green()},{c.blue()},0.22)"
@@ -2453,7 +2489,7 @@ def gui(minimized=False):
 
         # ---- tray
         def build_tray(self):
-            self.tray = QSystemTrayIcon(dot_icon(PAL["off"]), self)
+            self.tray = QSystemTrayIcon(tray_icon(on=False), self)
             m = QMenu(); self.tray_toggle = QAction("Connect", self, triggered=self.toggle)
             m.addAction(self.tray_toggle); self.recent_menu = m.addMenu("Recent servers")
             pm = m.addMenu("Pause")
@@ -2469,10 +2505,10 @@ def gui(minimized=False):
             cur = self.current()
             recent = tuple(self.state.get("recent", []))
             d = self.exit_info(); place = f"{d.get('city')}, {d.get('country')}" if d else ""
-            sig = (self.connected, self.flowing, cur and cur["id"], recent, len(self.locs), place)
+            sig = (self.connected, self.flowing, cur and cur["id"], recent, len(self.locs), place, ACCENT)
             if getattr(self, "_tray_sig", None) == sig: return
             self._tray_sig = sig
-            self.tray.setIcon(dot_icon(ACCENT if self.flowing else "#d9a400" if self.connected else PAL["off"]))
+            self.tray.setIcon(tray_icon(initials(cur) if self.connected and cur else "", not self.flowing, self.connected))
             self.tray.setToolTip("Tidewire – " + (tr("no traffic getting through") if self.connected and not self.flowing
                                                  else tr("connected to {server}").replace("{server}", label(cur)) if self.connected and cur
                                                  else tr("connected") if self.connected else tr("not connected"))

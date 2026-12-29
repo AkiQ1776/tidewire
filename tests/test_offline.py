@@ -357,6 +357,13 @@ class Log(Base):
         self.assertEqual(len(m.history()), 1); self.assertEqual(m.disconnects(), []); m.stats_summary()
 
 
+class Tray(Base):
+    def test_initials(self):
+        for city, want in (("New York", "NY"), ("Atlanta", "AT"), ("Ho Chi Minh City", "HC"), ("Asunción", "AS"), ("my_vps", "MV"), ("", "")):
+            self.assertEqual(m.initials({"city": city, "country": ""}), want)
+        self.assertEqual(m.initials({"city": "", "country": "Peru"}), "PE")
+
+
 class Window(Base):
     def test_window(self):
         try: from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QScrollArea
@@ -379,8 +386,13 @@ class Window(Base):
             self.assertGreater(page.verticalScrollBar().maximum(), 0)
             # a drop with the kill switch on: reason noted, button offered, click releases it
             self.setting(killswitch=True); m.connect_fallback(self.a)
-            w.user_down = False; poll(); self.assertTrue(w.connected)
+            def tray():                                             # the tile's colour, and whether there is a glow around it
+                i = w.tray.icon().pixmap(64, 64).toImage(); return i.pixelColor(9, 32).name(), i.pixelColor(4, 32).alpha() > 0
+            w.user_down = False; poll(); self.assertTrue(w.connected); self.assertEqual(tray(), ("#14474c", True))
+            for _ in range(2): poll(ok=False, rtt=None)             # one miss is forgiven
+            self.assertEqual(tray(), ("#2a3b3d", False)); poll(); self.assertEqual(tray(), ("#14474c", True))
             (STATE / "cons.json").write_text("{}"); poll(up=False, ok=False, rtt=None)
+            c = w.tray.icon().pixmap(64, 64).toImage().pixelColor(32, 5); self.assertEqual((c.red(), c.green()), (c.green(), c.blue()))
             spin(lambda: (m.session() or {}).get("drop")); w.refresh_home()
             self.assertIn("by itself", m.session()["drop"]); self.assertTrue(w.unblockbtn.isVisibleTo(w))
             w.unblock(); spin(lambda: not w.busy); self.assertFalse(self.rules()); self.assertFalse(w.unblockbtn.isVisibleTo(w))

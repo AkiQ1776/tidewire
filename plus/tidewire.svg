@@ -1,8 +1,16 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-  <!-- A wire between two points, shaped like a tide. -->
-  <rect x="8" y="8" width="112" height="112" rx="56" fill="#3d348b"/>
-  <path d="M30 70 C42 40 54 40 64 64 S86 88 98 58" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round"/>
-  <circle cx="30" cy="70" r="9" fill="#ffd166"/>
-  <circle cx="98" cy="58" r="9" fill="#ffd166"/>
+  <!-- A breaking wave made of three stripped wires. No clipping or gradients: Qt ignores clip-path. -->
+  <rect x="6" y="6" width="116" height="116" rx="27" fill="#14474c"/>
+  <g fill="none" stroke="#ffd08a" stroke-width="6.5" stroke-linecap="round">
+    <path d="M96.26 91.13 A42 42 0 0 1 82.34 100.69"/>
+    <path d="M89.88 75.65 A27.5 27.5 0 0 1 77.55 86.96"/>
+    <path d="M79.00 62.18 A13 13 0 0 1 69.21 74.60"/>
+  </g>
+  <g fill="none" stroke-width="12">
+    <path d="M6 76 H10 A14 14 0 0 0 24 62 A42 42 0 1 1 94.10 93.21" stroke="#f6ead3"/>
+    <path d="M6 90.5 H10 A28.5 28.5 0 0 0 38.5 62 A27.5 27.5 0 1 1 88.25 78.16" stroke="#7accb4"/>
+  </g>
+  <!-- the lowest wire, outlined so that it follows the rounded corner -->
+  <path d="M6.3 99 A27 27 0 0 0 11.25 110.98 A49 49 0 0 0 59 62 A7 7 0 1 1 72.79 63.69 L84.44 66.60 A19 19 0 1 0 47 62 A37 37 0 0 1 10 99 Z" fill="#ff9550"/>
 </svg>
