@@ -1,13 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Install sshark for the current user (~/.local). Use --uninstall to remove it.
+# Install Tidewire Lite for the current user (~/.local). Use --uninstall to remove it.
+# An install of the older names (SShark, SharkWG) is moved over.
 set -e
-SHARE="$HOME/.local/share/sshark"; BIN="$HOME/.local/bin/sshark"
-DESK="$HOME/.local/share/applications/sshark.desktop"
+DIR=$(cd "$(dirname "$0")" && pwd)
+SHARE="$HOME/.local/share/tidewire-lite"; BIN="$HOME/.local/bin/tidewire-lite"
+DESK="$HOME/.local/share/applications/tidewire-lite.desktop"
 if [ "$1" = "--uninstall" ]; then
-    nmcli connection delete sshark >/dev/null 2>&1 || true
+    nmcli connection delete tidewire-lite >/dev/null 2>&1 || true
     rm -rf "$SHARE" "$BIN" "$DESK"
-    echo "Removed. Your key and settings are still in ~/.config/sshark (delete it yourself if you want)."
+    echo "Removed. Your key and settings are still in ~/.config/tidewire-lite (delete it yourself if you want)."
     exit 0
 fi
 PY=""
@@ -21,24 +23,34 @@ if [ -z "$PY" ] || ! command -v nmcli >/dev/null; then
     echo "  Fedora:        sudo dnf install NetworkManager python3-pyside6 qt6-qtsvg curl iputils"
     exit 1
 fi
-# Upgrade from the old name (sharkwg): key and settings move over once; the old tunnel and launcher go.
-for d in .config .cache; do
-    if [ -d "$HOME/$d/sharkwg" ] && [ ! -e "$HOME/$d/sshark" ]; then mv "$HOME/$d/sharkwg" "$HOME/$d/sshark"; fi
-done
-nmcli connection delete sharkwg >/dev/null 2>&1 || true
-rm -rf "$HOME/.local/share/sharkwg" "$HOME/.local/bin/sharkwg" "$HOME/.local/share/applications/sharkwg.desktop"
+# Never pull the files away from under a running older version.
+if nmcli -t -f NAME connection show --active 2>/dev/null | grep -qxE 'sshark|sharkwg'; then
+    echo "SShark is still connected. Disconnect it, quit it from its tray icon, then run this again."
+    exit 1
+fi
+# Settings, key and cache of the older names move over (nothing is overwritten).
+"$PY" "$DIR/tidewire_lite.py" help >/dev/null
+
 mkdir -p "$SHARE" "$(dirname "$BIN")" "$(dirname "$DESK")"
-cp "$(dirname "$0")/sshark.py" "$(dirname "$0")/sshark.svg" "$SHARE/"
-printf '#!/bin/sh\nexec %s %s/sshark.py "$@"\n' "$PY" "$SHARE" > "$BIN"; chmod +x "$BIN"
+cp "$DIR/tidewire_lite.py" "$DIR/tidewire.svg" "$SHARE/"
+printf '#!/bin/sh\nexec %s %s/tidewire_lite.py "$@"\n' "$PY" "$SHARE" > "$BIN"; chmod +x "$BIN"
 cat > "$DESK" <<EOF
 [Desktop Entry]
 Type=Application
-Name=SShark
-Comment=Unofficial Surfshark WireGuard client
+Name=Tidewire Lite
+Comment=Unofficial WireGuard client for Surfshark
 Exec=$BIN
-Icon=$SHARE/sshark.svg
+Icon=$SHARE/tidewire.svg
 Categories=Network;
-StartupWMClass=sshark
+StartupWMClass=tidewire-lite
 EOF
-echo "Installed: run 'sshark' or find it in your app menu."
-[ -f "$HOME/.config/sshark/private.key" ] || echo "Next: save your Surfshark WireGuard private key to ~/.config/sshark/private.key (see README)."
+
+# The older program goes.
+for old in sshark sharkwg; do
+    nmcli connection delete id "$old" >/dev/null 2>&1 || true
+    rm -rf "$HOME/.local/bin/$old" "$HOME/.local/share/applications/$old.desktop" \
+        "$HOME/.local/share/$old/$old.py" "$HOME/.local/share/$old/$old.svg" "$HOME/.local/share/$old/__pycache__"
+    rmdir "$HOME/.local/share/$old" 2>/dev/null || true
+done
+echo "Installed: run 'tidewire-lite' or find it in your app menu."
+[ -f "$HOME/.config/tidewire-lite/private.key" ] || echo "Next: save your Surfshark WireGuard private key to ~/.config/tidewire-lite/private.key (see README)."

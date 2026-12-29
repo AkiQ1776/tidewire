@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Push a tag like v1.0.0 -> builds Linux tarballs + untested Windows .exe files and publishes a GitHub release.
+# Push a tag like v1.0.0 -> builds Linux tarballs and publishes a GitHub release.
 name: release
 on:
   push:
@@ -12,37 +12,6 @@ jobs:
   test:
     uses: ./.github/workflows/test.yml
 
-  windows:
-    runs-on: windows-latest
-    strategy:
-      matrix:
-        include:
-          - { name: sshark-lite, src: sshark.py }
-          - { name: sshark-plus, src: plus/sshark_plus.py }
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with: { python-version: "3.12" }
-      - run: pip install pyinstaller PySide6-Essentials
-      - name: Build
-        run: >
-          pyinstaller --onefile --windowed --uac-admin --noconfirm
-          --name ${{ matrix.name }}-windows-untested --paths . --hidden-import sshark_win
-          --add-data "plus/map.json.gz;." --add-data "plus/sshark.svg;."
-          ${{ matrix.src }}
-      - name: Smoke test (imports + Windows backend patch)
-        shell: python
-        run: |
-          import os, sys, runpy
-          sys.path.insert(0, ".")
-          os.environ["SSHARK_TEST"] = "1"
-          src = "${{ matrix.src }}"
-          g = runpy.run_path(src, run_name="not_main")
-          assert g["is_up"].__module__ == "sshark_win", "Windows backend not active"
-          print("ok:", src, "is_up() ->", g["is_up"]())
-      - uses: actions/upload-artifact@v6
-        with: { name: "${{ matrix.name }}-win", path: "dist/*.exe" }
-
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -50,15 +19,15 @@ jobs:
       - name: Package
         run: |
           V="${GITHUB_REF_NAME}"; mkdir -p out
-          mkdir -p sshark-lite-$V && cp sshark.py sshark.svg install.sh README.md LICENSE THIRD_PARTY.md sshark-lite-$V/
-          tar czf out/sshark-lite-$V-linux.tar.gz sshark-lite-$V
-          mkdir -p sshark-plus-$V && cp plus/* README.md LICENSE THIRD_PARTY.md sshark-plus-$V/
-          tar czf out/sshark-plus-$V-linux.tar.gz sshark-plus-$V
+          mkdir -p tidewire-lite-$V && cp tidewire_lite.py tidewire.svg install.sh README.md RELEASE_NOTES.md LICENSE THIRD_PARTY.md tidewire-lite-$V/
+          tar czf out/tidewire-lite-$V-linux.tar.gz tidewire-lite-$V
+          mkdir -p tidewire-$V && cp plus/* README.md RELEASE_NOTES.md LICENSE THIRD_PARTY.md tidewire-$V/
+          tar czf out/tidewire-$V-linux.tar.gz tidewire-$V
       - uses: actions/upload-artifact@v6
         with: { name: linux, path: out/* }
 
   release:
-    needs: [test, windows, linux]
+    needs: [test, linux]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:

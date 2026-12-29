@@ -1,35 +1,27 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""SShark: unofficial Surfshark WireGuard client (NetworkManager backend + Qt GUI).
+"""Tidewire Lite: unofficial Surfshark WireGuard client (NetworkManager backend + Qt GUI).
 
 Not affiliated with or endorsed by Surfshark.
 
-Linux: NetworkManager. Windows: WireGuard for Windows (sshark_win.py).
+Linux only: NetworkManager.
 
-CLI:  sshark                 open GUI
-      sshark up [query]      connect (query = city/country/code; default: smart)
-      sshark up dedicated    connect to your dedicated IP (add it in the GUI: ⋮ → Add dedicated IP…)
-      sshark down            disconnect
-      sshark status          print status and public IP
-      sshark list            list locations with load
-      sshark ping            ping every location, fastest first
-      sshark speed           speed test through the current route
+CLI:  tidewire-lite                 open GUI
+      tidewire-lite up [query]      connect (query = city/country/code; default: smart)
+      tidewire-lite up dedicated    connect to your dedicated IP (add it in the GUI: ⋮ → Add dedicated IP…)
+      tidewire-lite down            disconnect
+      tidewire-lite status          print status and public IP
+      tidewire-lite list            list locations with load
+      tidewire-lite ping            ping every location, fastest first
+      tidewire-lite speed           speed test through the current route
 """
-import json, math, os, re, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import json, math, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
 from pathlib import Path
 
-APP = "sshark"
-IFACE = "sshark"
+APP = "tidewire-lite"
+IFACE = "tidewire-lite"
 CFG = Path.home() / ".config" / APP
 CACHE = Path.home() / ".cache" / APP
-if os.name == "nt":                     # Windows: %APPDATA% / %LOCALAPPDATA%
-    CFG = Path(os.environ["APPDATA"]) / APP
-    CACHE = Path(os.environ["LOCALAPPDATA"]) / APP
-for _d in (CFG, CACHE):           # settings saved under the old name (sharkwg) move over once
-    _old = _d.with_name("sharkwg")
-    if _old.is_dir() and not _d.exists() and not os.environ.get("SSHARK_TEST"):
-        try: _old.rename(_d)
-        except OSError: pass
 KEYFILE = CFG / "private.key"
 STATE = CFG / "state.json"
 CUSTOM = CFG / "configs"          # drop dedicated-IP .conf files here
@@ -38,8 +30,58 @@ SETTINGS = CFG / "config.json"
 API = "https://api.surfshark.com/v4/server/clusters/"
 IPAPI = "https://surfshark.com/api/v1/server/user"
 ADDRESS = "10.14.0.2/16"
+ADDRESS6 = "fd00:7469:6465::2/128"    # only so IPv6 gets a route into the tunnel (the VPN carries IPv4 only)
 DNS = "162.252.172.57, 149.154.159.92"
 ACCENT = "#02bd88"                # default; user-selectable (settings "accent")
+
+# ---------------------------------------------------------------- upgrade from the older names
+OLD_NAMES = ("sshark", "sharkwg")                    # newest first
+NET = Path("/sys/class/net")
+
+
+def old_dirs():
+    """(old folder, new folder) for the settings, key and cache the older names left behind."""
+    return [(new.with_name(n), new) for new in (CFG, CACHE) for n in OLD_NAMES
+            if new.with_name(n).is_dir() and any(new.with_name(n).iterdir())]
+
+
+def old_app_running():
+    """An older version with its window open, or with its tunnel up: its files must not move under it."""
+    run_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    for name in OLD_NAMES:
+        with socket.socket(socket.AF_UNIX) as s:
+            try:
+                s.connect(f"{run_dir}/{name}-gui-{os.getuid()}"); return True
+            except OSError:
+                pass
+    return any((NET / n).exists() for n in OLD_NAMES)
+
+
+def _merge(old, new):
+    """Move what is in `old` to `new`, permissions kept. Whatever `new` already has stays untouched."""
+    if not os.path.lexists(new):
+        new.mkdir(parents=True); new.chmod(old.stat().st_mode & 0o777)
+    for src in list(old.iterdir()):
+        dst = new / src.name
+        if not os.path.lexists(dst):
+            shutil.move(str(src), str(dst))
+        elif src.is_dir() and dst.is_dir() and not src.is_symlink():
+            _merge(src, dst)
+    try: old.rmdir()
+    except OSError: pass                                 # something had to stay
+
+
+def migrate():
+    for old, new in old_dirs():
+        _merge(old, new)
+
+
+if not os.environ.get("TIDEWIRE_TEST") and old_dirs():
+    if old_app_running():
+        msg = "Quit SShark and disconnect it first, then start Tidewire Lite again."
+        if shutil.which("notify-send"): subprocess.run(["notify-send", "Tidewire Lite", msg])
+        sys.exit(msg)
+    migrate()
 
 for d in (CFG, CACHE, CUSTOM, DEDICATED, CACHE / "flags"):
     d.mkdir(parents=True, exist_ok=True)
@@ -51,7 +93,7 @@ for d in (CFG, CACHE):
 def _get(url, timeout=10):
     if not url.startswith("https://"):       # some addresses come from the server list
         raise ValueError("not an https address")
-    req = urllib.request.Request(url, headers={"User-Agent": "sshark/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "tidewire/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -216,6 +258,16 @@ def is_up():
     return IFACE in nm("-t", "-f", "NAME", "connection", "show", "--active", check=False).split()
 
 
+def block_ipv6(conf):
+    """Route all IPv6 into the tunnel, where the server drops it, so it can't go around the VPN. Lite has no
+    root helper and no firewall; this needs nothing but NetworkManager."""
+    def add(key, value, text):
+        line = re.search(rf"(?im)^[ \t]*{key}[ \t]*=.*$", text)
+        if not line: raise RuntimeError(f"This config has no {key} line.")
+        return text if value in line.group(0) else text[:line.end()].rstrip() + f", {value}" + text[line.end():]
+    return add("AllowedIPs", "::/0", add("Address", ADDRESS6, conf))
+
+
 def build_conf(loc):
     if loc["kind"] in OWN:
         return ensure_keepalive(Path(loc["file"]).read_text())
@@ -231,15 +283,15 @@ def build_conf(loc):
 def connect(loc):
     if official_app_up():
         raise RuntimeError("The official Surfshark app is connected. Quit it first.")
-    conf = build_conf(loc)                       # resolve before tearing down
-    with tempfile.TemporaryDirectory(prefix="sshark-", dir=os.environ.get("XDG_RUNTIME_DIR") or None) as d:
+    conf = block_ipv6(build_conf(loc))           # resolve before tearing down
+    with tempfile.TemporaryDirectory(prefix="tidewire-", dir=os.environ.get("XDG_RUNTIME_DIR") or None) as d:
         f = Path(d) / f"{IFACE}.conf"                # nmcli names the connection after the file
         f.touch(mode=0o600)
         f.write_text(conf)
         nm("connection", "delete", IFACE, check=False)
         nm("connection", "import", "type", "wireguard", "file", str(f))
     nm("connection", "modify", IFACE, "connection.autoconnect", "no",
-       "ipv4.dns-priority", "-100", "ipv4.dns-search", "~.", "ipv6.method", "disabled",
+       "ipv4.dns-priority", "-100", "ipv4.dns-search", "~.",
        *(["ipv4.routing-rules", "priority 31000 ipproto 1 table 254"]   # ICMP skips the tunnel
          if settings()["icmp_bypass"] else []))
     nm("connection", "up", IFACE)
@@ -301,11 +353,11 @@ def speedtest():
         r = subprocess.run(["ping", "-n", "-q", "-c", "5", "-i", "0.2", "-W", "1", "1.1.1.1"], capture_output=True, text=True)
         lat = round(float(r.stdout.rsplit("=", 1)[1].split("/")[1])) if "=" in r.stdout else 0
     def curl(*a):
-        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-A", "sshark/1.0", "--max-time", "12",
+        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-A", "tidewire/1.0", "--max-time", "12",
                             "-w", "%{speed_download} %{speed_upload}", *a], capture_output=True, text=True)
         return [float(x) for x in r.stdout.split()]
     down = curl(base + "__down?bytes=25000000")[0] * 8 / 1e6
-    up = subprocess.run(["sh", "-c", "head -c 25000000 /dev/urandom | curl -s -o /dev/null -A sshark/1.0 "
+    up = subprocess.run(["sh", "-c", "head -c 25000000 /dev/urandom | curl -s -o /dev/null -A tidewire/1.0 "
                          "--max-time 12 -w '%{speed_upload}' --data-binary @- " + base + "__up"],
                         capture_output=True, text=True).stdout
     up = float(up or 0) * 8 / 1e6
@@ -341,23 +393,24 @@ def cli(argv):
 
 
 # ---------------------------------------------------------------- GUI
+PRODUCT = {"plus": "Tidewire", "lite": "Tidewire Lite"}
+
+
 def single_instance(app, edition):
-    """One SShark window at a time (lite OR plus). A second launch of the same edition raises the
+    """One Tidewire window at a time (lite OR plus). A second launch of the same edition raises the
     running window; launching the other edition is refused. Returns the server, or None if we must exit."""
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import QMessageBox
-    if os.name == "nt":
-        name = f"sshark-gui-{os.environ.get('USERNAME', '')}"
-    else:                                                # absolute path: independent of $TMPDIR
-        name = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"sshark-gui-{os.getuid()}")
+    # absolute path: independent of $TMPDIR
+    name = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"tidewire-gui-{os.getuid()}")
     s = QLocalSocket(); s.connectToServer(name)
     if s.waitForConnected(500):
         s.write(b"show\n"); s.flush(); s.waitForReadyRead(1000)
         other = bytes(s.readAll()).decode().strip()
         s.disconnectFromServer()
         if other and other != edition:
-            QMessageBox.warning(None, "SShark Lite", f"SShark {other.title()} is already running.\n"
-                                f"Quit it from its tray icon before opening SShark {edition.title()}.")
+            QMessageBox.warning(None, "Tidewire Lite", f"{PRODUCT[other]} is already running.\n"
+                                f"Quit it from its tray icon before opening {PRODUCT[edition]}.")
         return None
     QLocalServer.removeServer(name)                     # stale socket from a crash
     srv = QLocalServer(app); srv.listen(name)
@@ -386,7 +439,7 @@ def gui():
         done = Signal(str, object)    # tag, result/exception
 
     def app_icon():
-        f = Path(__file__).resolve().parent / "sshark.svg"
+        f = Path(__file__).resolve().parent / "tidewire.svg"
         return QIcon(str(f)) if f.is_file() else dot_icon(ACCENT)
 
     def dot_icon(color):
@@ -394,7 +447,7 @@ def gui():
         p = QPainter(pm); p.setRenderHint(QPainter.Antialiasing)
         p.setBrush(QColor(color)); p.setPen(Qt.NoPen); p.drawEllipse(6, 6, 52, 52)
         p.setPen(QColor("white")); f = QFont(); f.setPixelSize(30); f.setBold(True); p.setFont(f)
-        p.drawText(pm.rect(), Qt.AlignCenter, "S"); p.end()
+        p.drawText(pm.rect(), Qt.AlignCenter, "T"); p.end()
         return QIcon(pm)
 
     def make_css():
@@ -421,7 +474,7 @@ def gui():
     class Win(QWidget):
         def __init__(self):
             super().__init__()
-            self.setWindowTitle("SShark Lite"); self.setMinimumSize(360, 600); self.resize(440, 720)
+            self.setWindowTitle("Tidewire Lite"); self.setMinimumSize(360, 600); self.resize(440, 720)
             self.setStyleSheet(CSS); self.setWindowIcon(app_icon())
             self.bus = Bus(); self.bus.done.connect(self.on_done)
             self.state = load_state(); self.locs = fetch_locations(); self.busy = False
@@ -459,7 +512,7 @@ def gui():
         # -- home page
         def build_home(self):
             w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(24, 16, 24, 24)
-            top = QHBoxLayout(); t = QLabel("<b>SShark</b> <span style='color:#9aa0a6'>Lite</span>"); t.setStyleSheet("font-size:16px")
+            top = QHBoxLayout(); t = QLabel("<b>Tidewire</b> <span style='color:#9aa0a6'>Lite</span>"); t.setStyleSheet("font-size:16px")
             menu_btn = QPushButton("⋮", objectName="flat"); m = QMenu(self)
             m.addAction("Refresh locations", lambda: self.bg("refresh", lambda: fetch_locations(refresh=True)))
             m.addAction("Add dedicated IP…", self.add_dedicated)
@@ -639,7 +692,7 @@ def gui():
         def add_dedicated(self):
             from PySide6.QtWidgets import QFileDialog, QMessageBox
             QMessageBox.information(self, "Add dedicated IP",
-                "SShark connects to your dedicated IP with its WireGuard config file:\n\n"
+                "Tidewire connects to your dedicated IP with its WireGuard config file:\n\n"
                 "1. Open my.surfshark.com → VPN → Manual setup → WireGuard.\n"
                 "2. Choose your Dedicated IP as the location and download the .conf file.\n"
                 "3. Select that file in the next window.\n\n"
@@ -649,7 +702,7 @@ def gui():
             if not p: return
             t = Path(p).read_text(errors="replace")
             if not all(k in t for k in ("[Interface]", "PrivateKey", "[Peer]", "Endpoint")):
-                QMessageBox.warning(self, "SShark Lite", "That file isn't a WireGuard config."); return
+                QMessageBox.warning(self, "Tidewire Lite", "That file isn't a WireGuard config."); return
             import re
             dst = DEDICATED / (re.sub(r"[^\w.-]", "_", Path(p).stem)[:40] + ".conf")
             dst.touch(mode=0o600); os.chmod(dst, 0o600); dst.write_text(t)
@@ -711,7 +764,7 @@ def gui():
             if getattr(self, "_tray_sig", None) == sig: return
             self._tray_sig = sig
             self.tray.setIcon(dot_icon(ACCENT if self.connected else "#3a3f47"))
-            self.tray.setToolTip("SShark Lite – " + (f"connected to {label(cur)}" if self.connected and cur
+            self.tray.setToolTip("Tidewire Lite – " + (f"connected to {label(cur)}" if self.connected and cur
                                                  else "connected" if self.connected else "not connected"))
             self.tray_toggle.setText("Disconnect" if self.connected else "Connect")
             self.recent_menu.clear()
@@ -798,7 +851,7 @@ def gui():
             if tag in ("up", "down"):
                 self.busy = False; self.state = load_state()
                 if isinstance(res, Exception):
-                    QMessageBox.warning(self, "SShark Lite", str(res))
+                    QMessageBox.warning(self, "Tidewire Lite", str(res))
                 self.bg("poll", is_up); return
             if tag == "poll" and not isinstance(res, Exception):
                 was = self.connected; self.connected = bool(res)
@@ -818,10 +871,6 @@ def gui():
     if srv is None: return
     w = Win(); serve_instance(srv, "lite", w); w.show(); sys.exit(app.exec())
 
-
-if os.name == "nt":
-    import sshark_win
-    sshark_win.patch(globals(), "lite")
 
 if __name__ == "__main__":
     cli(sys.argv[1:]) if len(sys.argv) > 1 else gui()

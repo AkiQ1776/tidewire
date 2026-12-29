@@ -10,7 +10,7 @@ If that file is missing, the app downloads Natural Earth 1:110m land shapes from
 
 ## Used at run time, not included
 
-PySide6 (Qt for Python) is used under the LGPL/GPL. The Windows builds, if made, bundle it.
+PySide6 (Qt for Python) is used under the LGPL/GPL.
 Flags and the server list are downloaded from Surfshark while the app runs.
 
 ## Trademarks

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+  <!-- A wire between two points, shaped like a tide. -->
+  <rect x="8" y="8" width="112" height="112" rx="56" fill="#3d348b"/>
+  <path d="M30 70 C42 40 54 40 64 64 S86 88 98 58" fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="30" cy="70" r="9" fill="#ffd166"/>
+  <circle cx="98" cy="58" r="9" fill="#ffd166"/>
+</svg>

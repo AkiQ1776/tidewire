@@ -1,22 +1,27 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Installs sshark-plus for the current user. --uninstall removes it (and the root helper, if present).
+# Installs Tidewire for the current user. --uninstall removes it (and the root helper, if present).
+# An install of the older names (SShark Plus, SharkWG Plus) is moved over.
 set -e
 DIR=$(cd "$(dirname "$0")" && pwd)
-SHARE="$HOME/.local/share/sshark-plus/app"
-BIN="$HOME/.local/bin/sshark-plus"
-DESK="$HOME/.local/share/applications/sshark-plus.desktop"
+SHARE="$HOME/.local/share/tidewire/app"
+BIN="$HOME/.local/bin/tidewire"
+DESK="$HOME/.local/share/applications/tidewire.desktop"
 
 if [ "$1" = "--uninstall" ]; then
-    "$BIN" down 2>/dev/null || true
-    if [ -e /usr/local/libexec/sshark-helper ] || [ -e /usr/local/libexec/sharkwg-helper ]; then
-        pkexec sh -c 'nft delete table inet sshark 2>/dev/null; nft delete table ip sshark_nat 2>/dev/null;
-            nft delete table inet sharkwg 2>/dev/null; nft delete table ip sharkwg_nat 2>/dev/null;
-            rm -f /usr/local/libexec/sshark-helper /usr/share/polkit-1/actions/io.github.sshark.helper.policy \
-                /usr/local/libexec/sharkwg-helper /usr/share/polkit-1/actions/io.github.sharkwg.helper.policy'
-    fi
-    rm -rf "$SHARE" "$BIN" "$DESK" "$HOME/.config/autostart/sshark-plus.desktop"
-    echo "Removed. Your settings stay in ~/.config/sshark-plus (delete it to wipe the key)."
+    [ ! -x "$BIN" ] || "$BIN" down || { echo "Couldn't disconnect, so nothing was removed."; exit 1; }
+    for f in tidewire-helper sshark-helper sharkwg-helper; do
+        [ -e "/usr/local/libexec/$f" ] || continue
+        pkexec sh -c 'for n in tidewire sshark sharkwg; do
+                nft delete table inet $n 2>/dev/null; nft delete table ip ${n}_nat 2>/dev/null
+            done
+            rm -f /usr/local/libexec/tidewire-helper /usr/local/libexec/sshark-helper /usr/local/libexec/sharkwg-helper
+            cd /usr/share/polkit-1/actions && rm -f io.github.akiq1776.tidewire.helper.policy \
+                io.github.sshark.helper.policy io.github.sharkwg.helper.policy'
+        break
+    done
+    rm -rf "$SHARE" "$BIN" "$DESK" "$HOME/.config/autostart/tidewire.desktop"
+    echo "Removed. Your settings stay in ~/.config/tidewire (delete it to wipe the key)."
     exit 0
 fi
 
@@ -32,36 +37,45 @@ if [ -z "$PY" ] || ! command -v nmcli >/dev/null; then
     exit 1
 fi
 
-# Upgrade from the old name (sharkwg-plus): settings, cache and history move over once.
-for d in .config .cache .local/share; do
-    if [ -d "$HOME/$d/sharkwg-plus" ] && [ ! -e "$HOME/$d/sshark-plus" ]; then mv "$HOME/$d/sharkwg-plus" "$HOME/$d/sshark-plus"; fi
-done
-rm -f "$HOME/.local/bin/sharkwg-plus" "$HOME/.local/share/applications/sharkwg-plus.desktop" \
-    "$SHARE/sharkwg_plus.py" "$SHARE/sharkwg-helper" "$SHARE/io.github.sharkwg.helper.policy" "$SHARE/sharkwg.svg"
-OLDAUTO="$HOME/.config/autostart/sharkwg-plus.desktop"
-if [ -f "$OLDAUTO" ]; then sed 's/sharkwg/sshark/g' "$OLDAUTO" > "$HOME/.config/autostart/sshark-plus.desktop"; rm -f "$OLDAUTO"; fi
+# Never pull the files away from under a running older version.
+if nmcli -t -f NAME connection show --active 2>/dev/null | grep -qxE 'shkp|shkphop|shkpovpn|shkpike'; then
+    echo "SShark Plus is still connected. Disconnect it, quit it from its tray icon, then run this again."
+    exit 1
+fi
+# Settings, keys, history and cache of the older names move over (nothing is overwritten).
+"$PY" "$DIR/tidewire.py" help >/dev/null
 
 mkdir -p "$SHARE" "$(dirname "$BIN")" "$(dirname "$DESK")"
-install -m755 "$DIR/sshark_plus.py" "$SHARE/sshark_plus.py"
-install -m755 "$DIR/sshark-helper" "$SHARE/sshark-helper"
-install -m644 "$DIR/io.github.sshark.helper.policy" "$SHARE/io.github.sshark.helper.policy"
+install -m755 "$DIR/tidewire.py" "$SHARE/tidewire.py"
+install -m755 "$DIR/tidewire-helper" "$SHARE/tidewire-helper"
+install -m644 "$DIR/io.github.akiq1776.tidewire.helper.policy" "$SHARE/io.github.akiq1776.tidewire.helper.policy"
 install -m644 "$DIR/map.json.gz" "$SHARE/map.json.gz"
-install -m644 "$DIR/sshark.svg" "$SHARE/sshark.svg"
-printf '#!/bin/sh\nexec %s %s "$@"\n' "$PY" "$SHARE/sshark_plus.py" > "$BIN"; chmod 755 "$BIN"
+install -m644 "$DIR/tidewire.svg" "$SHARE/tidewire.svg"
+printf '#!/bin/sh\nexec %s %s "$@"\n' "$PY" "$SHARE/tidewire.py" > "$BIN"; chmod 755 "$BIN"
 cat > "$DESK" <<EOF
 [Desktop Entry]
 Type=Application
-Name=SShark Plus
-Comment=Unofficial Surfshark client (WireGuard, OpenVPN, IKEv2)
+Name=Tidewire
+Comment=Unofficial client for Surfshark (WireGuard, OpenVPN, IKEv2)
 Exec=$BIN
-Icon=$SHARE/sshark.svg
+Icon=$SHARE/tidewire.svg
 Categories=Network;
+StartupWMClass=tidewire
 EOF
 
-KEY="$HOME/.config/sshark-plus/private.key"
+# The older program goes; its saved connections (all disconnected) too.
+for c in shkp shkphop shkpovpn shkpike; do nmcli connection delete id "$c" >/dev/null 2>&1 || true; done
+for old in sshark-plus sharkwg-plus; do
+    rm -rf "$HOME/.local/bin/$old" "$HOME/.local/share/applications/$old.desktop" "$HOME/.local/share/$old/app"
+    rmdir "$HOME/.local/share/$old" 2>/dev/null || true
+done
+
+KEY="$HOME/.config/tidewire/private.key"
 if [ ! -s "$KEY" ]; then
     mkdir -p "$(dirname "$KEY")"
-    for old in "$HOME/.config/sshark/private.key" "$HOME/.config/sharkwg/private.key"; do [ -s "$old" ] && install -m600 "$old" "$KEY" && break; done
+    for old in tidewire-lite sshark sharkwg; do
+        [ -s "$HOME/.config/$old/private.key" ] && install -m600 "$HOME/.config/$old/private.key" "$KEY" && break
+    done
 fi
 [ -s "$KEY" ] || echo "Next: save your Surfshark WireGuard private key to $KEY (chmod 600)."
-echo "Installed. Optional (kill switch, Invisible on LAN, app bypass): Settings → Install root helper."
+echo "Installed. Recommended (kill switch, IPv6 block, app bypass): Settings → Install root helper."

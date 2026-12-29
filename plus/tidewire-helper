@@ -1,0 +1,309 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""tidewire-helper: the only part of Tidewire that runs as root (via pkexec + polkit).
+
+Commands:
+  apply '<json>'        set the firewall state, but only if that does not weaken protection (no password).
+                        Exit code 3: it would weaken it, use "admin".
+  admin apply '<json>'  set any firewall state (polkit asks for an administrator password)
+  admin off             remove every Tidewire rule (password)
+  status                print the current Tidewire nftables ruleset
+  install <policy>      used by the installer, from a verified copy: install this helper and its policy,
+                        and remove the helpers, policies and rules of the older names
+
+Firewall state: {"killswitch", "lock", "allow_lan", "invisible_lan", "block_ipv6", "allow_icmp",
+"bypass_apps", "app_mode": "bypass"|"only", "endpoints": [IPs], "allow": [IPs], "guard": [IPs]}
+  endpoints  VPN server addresses; only the system (WireGuard, OpenVPN, strongSwan) may use them
+  allow      addresses that skip the kill switch (website bypass)
+  guard      addresses that may only be reached through the VPN (reverse mode)
+  lock       the state must not be removed without a password, even without the full kill switch
+
+Every input is validated; nothing from the caller reaches a shell.
+"""
+import fcntl, ipaddress, json, os, socket, subprocess, sys
+
+MARK = 0x5357           # bypass mark; also the WireGuard fwmark Tidewire sets
+VPNMARK = 0x5358        # reverse split tunnel: packets of listed apps go to the VPN table
+IFPFX = "tdw"           # every Tidewire tunnel interface starts with this
+LAN4 = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255"
+LAN6 = "fe80::/10, fc00::/7, ff00::/8"
+FIRST_USER = 1000       # lower user ids are the system's own accounts
+HELPER = "/usr/local/libexec/tidewire-helper"
+ACTIONS = "/usr/share/polkit-1/actions"
+POLICY = "io.github.akiq1776.tidewire.helper.policy"
+RUN = "/run/tidewire"   # cleared at every restart, like the firewall rules themselves
+OLD_FILES = ("/usr/local/libexec/sshark-helper", "/usr/local/libexec/sharkwg-helper",
+             ACTIONS + "/io.github.sshark.helper.policy", ACTIONS + "/io.github.sharkwg.helper.policy")
+OLD_TABLES = (("inet", "sshark"), ("ip", "sshark_nat"), ("inet", "sharkwg"), ("ip", "sharkwg_nat"))
+FLAGS = ("killswitch", "lock", "allow_lan", "invisible_lan", "block_ipv6", "allow_icmp", "bypass_apps")
+LISTS = ("endpoints", "allow", "guard")
+
+
+def die(msg, code=2):
+    print(msg, file=sys.stderr); sys.exit(code)
+
+
+def nft(script):
+    r = subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True)
+    if r.returncode:
+        die("nft: " + r.stderr.strip())
+
+
+def delete_table(family, name):
+    subprocess.run(["nft", "delete", "table", family, name], capture_output=True)
+
+
+def have_table():
+    return subprocess.run(["nft", "list", "table", "inet", "tidewire"], capture_output=True).returncode == 0
+
+
+def caller_uid():
+    uid = os.environ.get("PKEXEC_UID", str(os.getuid()))
+    if not uid.isdigit():
+        die("bad uid")
+    return int(uid)
+
+
+def parse(raw):
+    try:
+        cfg = json.loads(raw)
+        out = {k: bool(cfg.get(k)) for k in FLAGS}
+        out["app_mode"] = "only" if cfg.get("app_mode") == "only" else "bypass"
+        lists = {k: list(cfg.get(k, []))[:512] for k in LISTS}
+    except Exception:
+        die("bad json")
+    for k, items in lists.items():
+        nets = set()
+        for a in items:
+            try:
+                n = ipaddress.ip_network(str(a), strict=False)
+            except ValueError:
+                die(f"bad address {a!r}")
+            if n.version == 4:
+                if k == "endpoints" and n.prefixlen != 32:
+                    die(f"a server address must be a single address, not {a!r}")
+                nets.add(str(n))
+        out[k] = sorted(nets)
+    return out
+
+
+def remove():
+    delete_table("inet", "tidewire")
+    delete_table("ip", "tidewire_nat")
+
+
+def app_guard(c):
+    return c["bypass_apps"] and c["app_mode"] == "only"
+
+
+def skips_vpn(c):
+    return c["bypass_apps"] and c["app_mode"] == "bypass"
+
+
+def locks(c):
+    return c["killswitch"] or c["lock"]
+
+
+def tunnel_up():
+    return any(name.startswith(IFPFX) for _, name in socket.if_nameindex())
+
+
+def load():
+    try:
+        with open(RUN + "/state.json") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        die("needs a password: the saved firewall state is damaged", 3)
+
+
+def forget():
+    if os.path.exists(RUN + "/state.json"):
+        os.unlink(RUN + "/state.json")
+
+
+def weakens(old, new, uid):
+    """Why going from the loaded state to `new` gives up protection, or None."""
+    o = old["cfg"]
+    if o["invisible_lan"] and not new["invisible_lan"]:
+        return "it turns Invisible on LAN off"
+    if locks(o):
+        if (o["killswitch"] and not new["killswitch"]) or not locks(new):
+            return "it turns the kill switch off"
+        if app_guard(o) and (not app_guard(new) or uid != old["uid"]):
+            return "it lets the listed apps leave the VPN"
+    if o["block_ipv6"] and not new["block_ipv6"] and tunnel_up():
+        return "it unblocks IPv6 while the VPN is connected"
+    if o["killswitch"]:
+        if set(new["allow"]) - set(old["seen"]):
+            return "it adds an address that skips the kill switch"
+        if (new["allow_lan"] and not o["allow_lan"]) or (new["allow_icmp"] and not o["allow_icmp"]):
+            return "it lets more traffic past the kill switch"
+    if (o["killswitch"] or o["block_ipv6"]) and skips_vpn(new) and not (skips_vpn(o) and uid == old["uid"]):
+        return "it lets apps skip the VPN"
+    return None
+
+
+def ruleset(cfg, uid):
+    amark = VPNMARK if cfg["app_mode"] == "only" else MARK
+    slice_path = f"user.slice/user-{uid}.slice/user@{uid}.service/tidewireapps.slice"
+    slice_exists = os.path.isdir("/sys/fs/cgroup/" + slice_path)
+    tun = f'"{IFPFX}*"'
+
+    def nets(k):
+        return "{ " + ", ".join(cfg[k]) + " }"
+
+    rules = ["table inet tidewire {"]
+    # bypass apps: mark their packets so the WireGuard policy rule sends them via the main table
+    rules += ["  chain mangle_out { type route hook output priority mangle; policy accept;",
+              "    meta mark 0 ct mark != 0 meta mark set ct mark"]
+    if cfg["bypass_apps"] and slice_exists:
+        rules.append(f'    socket cgroupv2 level 4 "{slice_path}" meta mark set {amark}')
+    rules += ["    meta mark != 0 ct mark set meta mark", "  }",
+              "  chain mangle_pre { type filter hook prerouting priority mangle; policy accept;",
+              "    meta mark 0 ct mark != 0 meta mark set ct mark", "  }"]
+    if cfg["killswitch"]:
+        rules += ["  chain ks_out { type filter hook output priority filter; policy accept;",
+                  '    oifname "lo" accept',
+                  f"    oifname {tun} accept",
+                  "    rt ipsec exists accept",
+                  f"    meta mark {MARK} accept",
+                  "    udp sport 68 udp dport 67 accept",
+                  *(["    meta l4proto icmp accept"] if cfg["allow_icmp"] else [])]
+        if cfg["endpoints"]:
+            # Programs of ordinary users may not use the server addresses. The kernel's own WireGuard
+            # sockets have no owner, so the first rule never matches them.
+            rules += [f"    ip daddr {nets('endpoints')} meta skuid >= {FIRST_USER} counter drop",
+                      f"    ip daddr {nets('endpoints')} accept"]
+        if cfg["allow"]:
+            rules.append(f"    ip daddr {nets('allow')} accept")
+        if cfg["allow_lan"]:
+            rules += [f"    ip daddr {{ {LAN4} }} accept", f"    ip6 daddr {{ {LAN6} }} accept"]
+        rules += ["    counter drop", "  }"]
+        # traffic passing through this PC: containers and virtual machines behind NAT
+        rules += ["  chain ks_fwd { type filter hook forward priority filter; policy accept;",
+                  f"    oifname {tun} accept",
+                  f"    iifname {tun} accept",
+                  "    rt ipsec exists accept",
+                  f"    meta mark {MARK} accept"]
+        if cfg["allow"]:
+            rules.append(f"    ip daddr {nets('allow')} accept")
+        # containers must still reach each other when the local network is closed
+        same = "" if cfg["allow_lan"] else 'meta iifkind "bridge" meta oifkind "bridge" '
+        rules += [f"    ct direction reply ip daddr {{ {LAN4} }} accept",       # answers on their way back
+                  f"    {same}ip daddr {{ {LAN4} }} accept", f"    {same}ip6 daddr {{ {LAN6} }} accept",
+                  "    counter drop", "  }"]
+    if cfg["block_ipv6"]:                   # the tunnel is IPv4 only; refuse IPv6 that would go around it
+        v6 = (f'    meta nfproto ipv6 oifname != "lo" oifname != {tun} meta mark != {MARK} '
+              f"ip6 daddr != {{ {LAN6} }} counter reject")
+        rules += ["  chain ipv6_guard { type filter hook output priority filter; policy accept;", v6, "  }",
+                  "  chain ipv6_fwd { type filter hook forward priority filter; policy accept;", v6, "  }"]
+    guard = []                              # VPN-only apps and sites never leave outside the tunnel
+    if app_guard(cfg):
+        guard.append(f'    meta mark {VPNMARK} oifname != {tun} oifname != "lo" counter drop')
+    if cfg["guard"]:
+        guard.append(f'    ip daddr {nets("guard")} oifname != {tun} oifname != "lo" counter drop')
+    if guard:
+        for hook, name in (("output", "app_guard"), ("forward", "app_fwd")):
+            rules += [f"  chain {name} {{ type filter hook {hook} priority filter; policy accept;", *guard, "  }"]
+    if cfg["invisible_lan"]:
+        rules += ["  chain lan_in { type filter hook input priority filter; policy accept;",
+                  "    ct state established,related accept",
+                  '    iifname "lo" accept',
+                  "    udp sport 67 accept",
+                  "    meta l4proto ipv6-icmp accept",
+                  f"    ct state new ip saddr {{ {LAN4} }} drop",
+                  f"    ct state new ip6 saddr {{ {LAN6} }} drop", "  }"]
+    rules.append("}")
+    rules += ["table ip tidewire_nat {",
+              "  chain post { type nat hook postrouting priority srcnat; policy accept;",
+              f"    meta mark {MARK} oifname != {tun} masquerade",
+              f"    meta mark {VPNMARK} oifname {tun} masquerade", "  }", "}"]
+    return rules, slice_exists
+
+
+def apply(raw, admin):
+    new = parse(raw)
+    uid = caller_uid()
+    old = None if admin else load()
+    if not admin:
+        if old is None and have_table():
+            die("needs a password: rules are loaded that this helper has no record of", 3)
+        if old and locks(old["cfg"]):               # guarded site addresses change; guarding more is free
+            new["guard"] = sorted(set(new["guard"]) | set(old["cfg"]["guard"]))
+        why = old and weakens(old, new, uid)
+        if why:
+            die("needs a password: " + why, 3)
+    if not any(new[k] for k in ("killswitch", "invisible_lan", "block_ipv6", "bypass_apps", "guard")):
+        remove(); forget()
+        print("ok"); return
+    rules, slice_exists = ruleset(new, uid)
+    # replaced in one transaction: no unprotected moment, and a rejected ruleset leaves the old one in place
+    swap = ["table inet tidewire", "delete table inet tidewire", "table ip tidewire_nat", "delete table ip tidewire_nat"]
+    nft("\n".join(swap + rules) + "\n")
+    seen = set(new["allow"])
+    if old and old["cfg"]["killswitch"] and new["killswitch"]:      # site addresses change; keep the accepted ones
+        seen |= set(old["seen"])
+    with open(RUN + "/state.tmp", "w") as f:
+        json.dump({"cfg": new, "seen": sorted(seen)[-2048:], "uid": uid}, f)
+    os.replace(RUN + "/state.tmp", RUN + "/state.json")
+    with open("/proc/sys/net/ipv4/conf/all/src_valid_mark", "w") as f:
+        f.write("1")
+    print("ok" + ("" if slice_exists or not new["bypass_apps"] else " (no bypass apps running yet)"))
+
+
+def put(source, target, mode):
+    """Copy a file into place in one step, owned by root."""
+    os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+    with open(source, "rb") as f:
+        data = f.read()
+    tmp = target + ".new"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+
+
+def install(policy):
+    me = os.path.realpath(__file__)
+    if me == os.path.realpath(HELPER):
+        die("install is run by the installer, not by the installed helper")
+    os.umask(0o022)
+    put(me, HELPER, 0o755)
+    put(policy, f"{ACTIONS}/{POLICY}", 0o644)
+    for f in OLD_FILES:
+        if os.path.lexists(f):
+            os.unlink(f)
+    for family, name in OLD_TABLES:
+        delete_table(family, name)
+    print("ok")
+
+
+def main():
+    if os.geteuid() != 0:
+        die("must run as root (pkexec)")
+    a = sys.argv[1:]
+    if a == ["status"]:
+        print(subprocess.run(["nft", "list", "table", "inet", "tidewire"], capture_output=True, text=True).stdout)
+        return
+    if len(a) == 2 and a[0] == "install":
+        install(a[1]); return
+    admin = a[:1] == ["admin"]
+    if admin:
+        a = a[1:]
+    if not ((len(a) == 2 and a[0] == "apply") or (admin and a == ["off"])):
+        die(__doc__)
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    with open(RUN + "/lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if a == ["off"]:
+            remove(); forget(); print("ok")
+        else:
+            apply(a[1], admin)
+
+
+if __name__ == "__main__":
+    main()

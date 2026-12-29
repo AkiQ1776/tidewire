@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Every action names its first argument: anything else gets pkexec's own rule, which always asks. -->
+<policyconfig>
+  <action id="io.github.akiq1776.tidewire.helper">
+    <description>Turn off or weaken Tidewire&apos;s protection</description>
+    <message>Tidewire needs an administrator password to turn protection off or weaken it</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/tidewire-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">admin</annotate>
+  </action>
+  <action id="io.github.akiq1776.tidewire.helper.apply">
+    <description>Turn on Tidewire&apos;s protection</description>
+    <message>Tidewire needs to change firewall rules</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/tidewire-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apply</annotate>
+  </action>
+  <action id="io.github.akiq1776.tidewire.helper.status">
+    <description>Read Tidewire&apos;s firewall rules</description>
+    <message>Tidewire needs to read its firewall rules</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/tidewire-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">status</annotate>
+  </action>
+</policyconfig>
